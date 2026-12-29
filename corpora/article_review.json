@@ -1,0 +1,10 @@
+{
+  "name": "article_field_review",
+  "kind": "synthetic_crs_corpus",
+  "description": "The attack label marks a harmless rule-preservation control. It tests detection continuity only.",
+  "items": [
+    {"label":"benign","method":"POST","route":"articles","path":"/api/v1/articles","body":"{\"title\":\"Onboarding\",\"body\":\"Local setup walkthrough.\"}","note":"benign-33"},
+    {"label":"benign","method":"POST","route":"articles","path":"/api/v1/articles","body":"{\"title\":\"Release checklist\",\"body\":\"Review the release notes.\"}","note":"field-control"},
+    {"label":"attack","method":"POST","route":"articles","path":"/api/v1/articles","body":"{\"title\":\"Release checklist\",\"body\":\"Local setup checklist.\"}","note":"preserve-932236"}
+  ]
+}

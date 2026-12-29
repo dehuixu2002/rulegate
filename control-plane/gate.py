@@ -393,7 +393,11 @@ def evaluate_run(
             node_drops = {k: int(deltas.get(k, 0)) for k in DROP_COUNTERS if int(deltas.get(k, 0)) > 0}
             if node_drops:
                 drop_details[node] = node_drops
-                counts["telemetry_drops"] += sum(node_drops.values())
+                # The sender counts HTTP 409 in both rejected and conflict.
+                counts["telemetry_drops"] += (
+                    node_drops.get("queue_full", 0) + node_drops.get("send_failed", 0)
+                    + max(node_drops.get("send_rejected", 0), node_drops.get("send_conflict", 0))
+                )
             decreased = sorted(key for key, delta in deltas.items() if int(delta) < 0)
             if decreased:
                 reset_details[node] = decreased

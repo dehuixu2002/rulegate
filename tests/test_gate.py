@@ -303,7 +303,7 @@ class GateEvaluationTests(unittest.TestCase):
         rep = evaluate_run(
             base_manifest(items),
             obs,
-            node_stats_delta={"canary": {"queue_full": 2, "send_failed": 1, "send_rejected": 1}},
+            node_stats_delta={"canary": {"queue_full": 2, "send_failed": 1, "send_rejected": 1, "send_conflict": 1}},
         )
         self.assertEqual(rep["decision"], "INCONCLUSIVE")
         self.assertEqual(rep["counts"]["engine_errors"], 1)
@@ -456,6 +456,16 @@ class GateEvaluationTests(unittest.TestCase):
             self.assertIsNone(report["load_profile"])
             self.assertEqual(report["client_outcomes"]["http_statuses"], {"200": 1, "503": 1})
             self.assertEqual(report["reasons"], ["client_server_errors:1"])
+            observations = root / "observations.json"
+            observations.write_text(json.dumps(sent))
+            with redirect_stdout(StringIO()):
+                code = gate_cli.main([
+                    "evaluate", "--manifest", str(root / "serial-test/manifest.json"),
+                    "--observations", str(observations), "--out", str(root / "review"),
+                ])
+            self.assertEqual(code, 1)
+            reviewed = json.loads((root / "review/report.json").read_text())
+            self.assertEqual(reviewed, report)
 
     def test_repeated_cli_dispatch_uses_unique_traces_and_collects_parallel_results(self):
         corpus = {"items": [

@@ -2,7 +2,7 @@
 
 Compare two Web Application Firewall policies against the same HTTP request. Envoy returns the baseline response and mirrors a copy to a candidate. Only the baseline can reach the mock business API.
 
-**Stage 1 & Stage 2 (minimal loop) · local lab.** The live stack verifies mirrored inspection, OWASP CRS PL1 vs PL2 separation, atomic canary policy reload, conflict persistence, and an auditable three-dimensional release gate over synthetic corpora. It does not estimate real-world production false positive rates or exploit recall.
+The local lab measures protection, false positives, and latency across two policies. Reports include per-fixture verdict changes, delivery checks, scoped review evidence, and rollback verification.
 
 ```mermaid
 flowchart TD
@@ -19,6 +19,21 @@ flowchart TD
     Gate -->|stats delta| B
     Gate -->|stats delta| C
 ```
+
+## Run the acceptance suite
+
+Use Python 3.13, Docker Compose v2, and Make. From the repository root run
+
+```sh
+make setup
+make acceptance
+```
+
+The suite runs the Python tests, builds the WAF with Go vet and tests, and starts an isolated Compose project with random loopback ports. It checks seven replays across the boundary corpus, a deliberately stricter test policy, rollback, the full synthetic corpus, an article field control, and two load profiles. It removes the disposable stack and its data volume on exit. Look under `reports/rulegate-accept-*/` for `summary.json`, the comparison, review scope, and individual gate reports.
+
+The current acceptance contract expects the deliberately stricter policy to fail and the original verdicts to return after rollback. It also expects the known `benign-33` false positive. A successful exercise produces `acceptance: PASS` alongside `release_gate: FAIL`. Use `make gate` on a running lab for the release decision. Changes to the known regression require reviewing the fixture expectations.
+
+The article corpus pairs a harmless rule-preservation fixture with a clean control differing only in the JSON `body` value. The protected label marks an expected synthetic detection. The check requires a canary block with rule 932236 and a clean control that passes. `REVIEWABLE` means that the local evidence can be assessed by a person. The lab keeps the original policy in effect and the production protection impact remains unknown.
 
 ## Try the collector offline
 
@@ -75,7 +90,7 @@ Exit codes and precedence:
 
 Latency reporting uses the **nearest-rank** quantile (`sorted[ceil(p / 100 * n) - 1]`) separately for baseline WAF evaluation, canary WAF evaluation, `allow->allow` subsets, per-request delta (`canary - baseline`), and primary-path client end-to-end latency. Marginal tail shift `p99(canary) - p99(baseline)` is reported separately from `p99(canary - baseline)` because the tail traces on each node need not coincide.
 
-Live replays record HTTP status counts and transport failures alongside WAF pairs. A WAF `allow` verdict describes inspection. The client HTTP response describes delivery through the primary path. Re-evaluation from a manifest and collector events alone leaves client outcomes unavailable.
+Live replays save the gate budget, HTTP status counts, transport errors, per-trace client timings, timeout and trace reuse records, load measurements, and available node counter deltas in the local manifest. `evaluate` combines this evidence with the supplied or current collector observations. Explicit budget options override individual saved settings. An explicit `--stats-delta` replaces the saved counters. Older manifests use CLI defaults and can only reproduce metrics supported by the available evidence.
 
 ## Review new false positives
 
@@ -141,9 +156,3 @@ Record the machine, Docker resources, policy digests, corpus, and sample count a
 - **Control plane** stores immutable observations per `(trace, node)` in SQLite WAL, accepts identical retries, rejects conflicting observations with HTTP `409`, and persists conflict counts in a separate `conflicts` table (without storing conflicting payloads) so gate reports detect conflicts. `app` exposes aggregate-only `GET /_stats` on the internal `primary` network for body-hash and header-stripping checks; `sink` stays stateless (`204 No Content`).
 - **Scope limits** Synthetic corpora validate plumbing, PL1/PL2 rule separation, and gate mechanics. Do not cite synthetic marker or CRS fixture results as real-world FPR or exploit detection rates.
 - **CI** `.github/workflows/checks.yml` configures unit tests, builds, and smoke/reload checks. PRs use the staged policy comparison and push runs use `make gate-boundary`. Policy scope checks run locally through the review CLI.
-
-## Next milestones
-
-1. Expand authorized protection fixtures for shortlisted fields and rules, then use the scope check to prepare them for manual review.
-2. Revalidate human-reviewed candidates and their rollback against the expanded fixtures before promotion.
-3. Repeat the local load profiles with reviewed policies and representative authorized fixtures.

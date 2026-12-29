@@ -38,6 +38,40 @@ func writePolicyAtomic(t *testing.T, path, content string) {
 	}
 }
 
+func TestTelemetryDelivery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev event
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			t.Error(err)
+		}
+		switch ev.Trace {
+		case "ok":
+			w.WriteHeader(http.StatusOK)
+		case "conflict":
+			w.WriteHeader(http.StatusConflict)
+		default:
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		}
+	}))
+	defer server.Close()
+	var stats telemetryStats
+	deliver := func(traces ...string) {
+		events := make(chan event, len(traces))
+		for _, trace := range traces {
+			events <- event{Trace: trace}
+		}
+		close(events)
+		send(events, &stats, server.URL)
+	}
+	deliver("ok", "conflict", "invalid")
+	server.Close()
+	deliver("unavailable")
+	got := stats.snapshot("canary", "test")
+	if got.SentOK != 1 || got.SendRejected != 2 || got.SendConflict != 1 || got.SendFailed != 1 {
+		t.Fatalf("unexpected delivery counters: %+v", got)
+	}
+}
+
 func TestReloadAndBody(t *testing.T) {
 	e, path := loadTempEngine(t, `SecRule REQUEST_HEADERS:X-RuleGate-Demo "@streq block" "id:100002,phase:1,deny,status:403,log"`)
 	before := e.current.Load()

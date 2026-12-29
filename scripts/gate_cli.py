@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from functools import partial
 from http.client import HTTPException
 from ipaddress import ip_address
@@ -233,22 +234,34 @@ def cmd_run(args: argparse.Namespace) -> int:
             "attempts_per_second": round(len(completed) * 10**9 / dispatch_ns, 2) if dispatch_ns else None,
         }
     budget = _budget_from_args(args, require_run_id=True)
-    report = evaluate_run(
-        manifest,
-        observations,
-        budget,
-        node_stats_delta=stats_delta,
-        preexisting_traces=preexisting,
-        timed_out_traces=pending,
-        client_e2e_us=client_e2e_us,
-        client_outcomes=client_outcomes,
-        load_profile=load,
-    )
+    manifest["replay_budget"] = asdict(budget)
+    manifest["replay_evidence"] = {
+        "node_stats_delta": stats_delta,
+        "preexisting_traces": sorted(preexisting),
+        "timed_out_traces": sorted(pending),
+        "client_e2e_us": client_e2e_us,
+        "client_outcomes": client_outcomes,
+        "load_profile": load,
+    }
+    report = _evaluate_replay(manifest, observations, budget)
     out_dir = Path(args.out) / run_id
     md = _write_outputs(out_dir, manifest, report)
     print(md)
     print(f"Artifacts saved to: {out_dir}")
     return report["exit_code"]
+
+
+def _evaluate_replay(manifest, observations, budget, stats_delta=None) -> dict:
+    evidence = manifest.get("replay_evidence", {})
+    return evaluate_run(
+        manifest, observations, budget,
+        node_stats_delta=stats_delta if stats_delta is not None else evidence.get("node_stats_delta"),
+        preexisting_traces=set(evidence.get("preexisting_traces", [])),
+        timed_out_traces=set(evidence.get("timed_out_traces", [])),
+        client_e2e_us=evidence.get("client_e2e_us"),
+        client_outcomes=evidence.get("client_outcomes"),
+        load_profile=evidence.get("load_profile"),
+    )
 
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
@@ -261,8 +274,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             for item in manifest["items"]
         }
     stats_delta = json.loads(Path(args.stats_delta).read_text()) if args.stats_delta else None
-    budget = _budget_from_args(args, require_run_id=args.require_run_id)
-    report = evaluate_run(manifest, observations, budget, node_stats_delta=stats_delta)
+    settings = dict(manifest.get("replay_budget", {}))
+    for key in asdict(GateBudget()):
+        if getattr(args, key) is not None:
+            settings[key] = getattr(args, key)
+    budget = GateBudget(**settings)
+    report = _evaluate_replay(manifest, observations, budget, stats_delta)
     if args.out:
         md = _write_outputs(Path(args.out), None, report)
     else:
@@ -353,7 +370,8 @@ def main(argv: list[str] | None = None) -> int:
     ev_p.add_argument("--out", default=None)
     ev_p.add_argument("--require-run-id", action="store_true")
     _add_budget_args(ev_p)
-    ev_p.set_defaults(func=cmd_evaluate)
+    # Only explicitly supplied options override a saved run budget.
+    ev_p.set_defaults(func=cmd_evaluate, **dict.fromkeys(asdict(GateBudget())))
 
     review_p = sub.add_parser("review", help="Check the scope and recorded evidence for manual policy review")
     review_p.add_argument("--scope", required=True, help="Path to the proposed review scope JSON")

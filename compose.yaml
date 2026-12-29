@@ -21,7 +21,7 @@ services:
   edge:
     image: envoyproxy/envoy:v1.38.1
     volumes: ["./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro"]
-    ports: ["127.0.0.1:10000:10000"]
+    ports: ["127.0.0.1:${RULEGATE_EDGE_PORT:-10000}:10000"]
     networks: [edge]
     depends_on:
       baseline: {condition: service_healthy}
@@ -50,7 +50,7 @@ services:
     <<: *python
     environment: {DB_PATH: /data/traces.sqlite}
     volumes: ["events:/data"]
-    ports: ["127.0.0.1:18080:8000"]
+    ports: ["127.0.0.1:${RULEGATE_CONTROL_PORT:-18080}:8000"]
     networks: [telemetry]
 networks:
   edge: {}

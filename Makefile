@@ -1,5 +1,7 @@
 PYTHON ?= .venv/bin/python
-.PHONY: setup test demo up smoke reload gate-boundary gate gate-load down
+.PHONY: setup test demo up smoke reload gate-boundary gate gate-load acceptance down
+acceptance: test
+	$(PYTHON) scripts/acceptance.py
 setup:
 	python3 -m venv .venv
 	$(PYTHON) -m pip install -r requirements-dev.txt

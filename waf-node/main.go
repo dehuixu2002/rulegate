@@ -68,7 +68,7 @@ func (s *telemetryStats) snapshot(node, version string) statsSnapshot {
 	}
 }
 
-func send(events <-chan event, stats *telemetryStats) {
+func send(events <-chan event, stats *telemetryStats, endpoint string) {
 	client := http.Client{Timeout: 2 * time.Second}
 	for ev := range events {
 		payload, err := json.Marshal(ev)
@@ -77,7 +77,7 @@ func send(events <-chan event, stats *telemetryStats) {
 			log.Print("telemetry marshal failed")
 			continue
 		}
-		resp, err := client.Post("http://control:8000/v1/events", "application/json", bytes.NewReader(payload))
+		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
 		if err != nil {
 			stats.sendFailed.Add(1)
 			log.Print("telemetry unavailable")
@@ -204,7 +204,7 @@ func main() {
 	var stats telemetryStats
 	go serve("127.0.0.1:9090", adminHandler(node, path, &e, &stats))
 	events := make(chan event, 1024)
-	go send(events, &stats)
+	go send(events, &stats, "http://control:8000/v1/events")
 	dest, _ := url.Parse(target)
 	serve(":8080", gateway(node, &e, events, &stats, httputil.NewSingleHostReverseProxy(dest)))
 }
