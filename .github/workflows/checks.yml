@@ -8,12 +8,29 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: make setup test
+      - name: Stage an isolated canary policy for PR checks
+        if: github.event_name == 'pull_request'
+        run: |
+          policy_dir=$(mktemp -d "${RUNNER_TEMP}/rulegate-policy.XXXXXX")
+          chmod 0755 "$policy_dir"
+          install -m 0644 policies/canary/policy.conf "$policy_dir/policy.conf"
+          printf 'RULEGATE_CANARY_POLICY_DIR=%s\n' "$policy_dir" >> "$GITHUB_ENV"
       - run: make up
+      - name: Compare PR canary policy with the base commit
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/pr_policy_check.py --base "$PR_BASE_SHA" --policy-dir "$RULEGATE_CANARY_POLICY_DIR"
       - run: make smoke && make reload && make smoke
+      - if: github.event_name != 'pull_request'
+        run: make gate-boundary
       - if: failure()
         run: docker compose logs --tail=80
       - if: always()

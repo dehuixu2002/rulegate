@@ -1,35 +1,58 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func TestReloadAndBody(t *testing.T) {
-	path := t.TempDir() + "/policy.conf"
-	var e engine
-	load := func(rule string) error {
-		if err := os.WriteFile(path, []byte(rule), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return e.load(path)
-	}
-	if err := load("SecRule REQUEST_HEADERS:X-RuleGate-Demo \"@streq block\" \"id:100002,phase:1,deny,status:403,log\""); err != nil {
+func loadTempEngine(t *testing.T, rule string) (*engine, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.conf")
+	if err := os.WriteFile(path, []byte(rule), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var e engine
+	if err := e.load(path); err != nil {
+		t.Fatal(err)
+	}
+	return &e, path
+}
+
+func writePolicyAtomic(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloadAndBody(t *testing.T) {
+	e, path := loadTempEngine(t, `SecRule REQUEST_HEADERS:X-RuleGate-Demo "@streq block" "id:100002,phase:1,deny,status:403,log"`)
 	before := e.current.Load()
-	if load("NotAValidDirective abc") == nil || e.current.Load() != before {
+	if err := os.WriteFile(path, []byte("NotAValidDirective abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if e.load(path) == nil || e.current.Load() != before {
 		t.Fatal("bad policy replaced active snapshot")
 	}
 	events := make(chan event, 2)
+	var stats telemetryStats
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(w, r.Body)
 	})
-	h := gateway("canary", &e, events, next)
+	h := gateway("canary", e, events, &stats, next)
 	for _, block := range []bool{true, false} {
 		req := httptest.NewRequest("POST", "/api/v1/orders", strings.NewReader("{}"))
 		req.Host = "lab.example"
@@ -49,5 +72,171 @@ func TestReloadAndBody(t *testing.T) {
 		if !block && (w.Body.String() != "{}" || ev.Verdict != "allow") {
 			t.Fatalf("body not forwarded: %+v", ev)
 		}
+	}
+}
+
+func TestPL1VsPL2(t *testing.T) {
+	pl1, _ := loadTempEngine(t, `SecAction "id:100001,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=1,setvar:tx.detection_paranoia_level=1"`)
+	pl2, _ := loadTempEngine(t, `SecAction "id:100001,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=2,setvar:tx.detection_paranoia_level=2"`)
+	var s1, s2 telemetryStats
+	e1, e2 := make(chan event, 1), make(chan event, 1)
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+
+	// Two double-encoded query params trigger CRS PL2 rule 920230 (WARNING=3 each => score 6 >= 5).
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest("GET", "/api/v1/search?a=%2520&b=%2520", nil)
+		req.Host = "lab.example"
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "RuleGate/1")
+		req.Header.Set("X-Trace-ID", "pl-check")
+		return req
+	}
+
+	w1 := httptest.NewRecorder()
+	gateway("baseline", pl1, e1, &s1, ok).ServeHTTP(w1, makeReq())
+	ev1 := <-e1
+
+	w2 := httptest.NewRecorder()
+	gateway("canary", pl2, e2, &s2, ok).ServeHTTP(w2, makeReq())
+	ev2 := <-e2
+
+	if ev1.Verdict != "allow" || slices.Contains(ev1.Rules, 920230) {
+		t.Fatalf("PL1 unexpectedly blocked or hit 920230: verdict=%s rules=%v", ev1.Verdict, ev1.Rules)
+	}
+	if ev2.Verdict != "block" || !slices.Contains(ev2.Rules, 920230) || !slices.Contains(ev2.Rules, 949110) {
+		t.Fatalf("PL2 failed to block via CRS 920230/949110: verdict=%s rules=%v", ev2.Verdict, ev2.Rules)
+	}
+	if ev2.AnomalyScore == nil || *ev2.AnomalyScore < 5 {
+		t.Fatalf("expected PL2 inbound anomaly score >= 5, got %v", ev2.AnomalyScore)
+	}
+	// Ensure redacted metadata contains no query string payload.
+	encoded, err := json.Marshal(ev2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "%2520") {
+		t.Fatalf("telemetry leaked query payload: %s", encoded)
+	}
+}
+
+func TestHeadersBodyLimitsAndRedaction(t *testing.T) {
+	e, _ := loadTempEngine(t, `SecAction "id:100001,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=1,setvar:tx.detection_paranoia_level=1"`)
+	events := make(chan event, 4)
+	var stats telemetryStats
+	var seenHost, seenLabel, seenRun, seenBody string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		seenLabel = r.Header.Get("X-Corpus-Label")
+		seenRun = r.Header.Get("X-RuleGate-Run")
+		b, _ := io.ReadAll(r.Body)
+		seenBody = string(b)
+		w.WriteHeader(200)
+	})
+	h := gateway("baseline", e, events, &stats, next)
+
+	req := httptest.NewRequest("POST", "/api/v1/orders?secret=should-not-appear", strings.NewReader(`{"note":"private-body"}`))
+	req.Host = "lab.example"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "RuleGate/1")
+	req.Header.Set("Cookie", "session=super-secret-cookie")
+	req.Header.Set("X-Trace-ID", "hdr-check")
+	req.Header.Set("X-Corpus-Label", "benign")
+	req.Header.Set("X-RuleGate-Run", "run_123")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	ev := <-events
+	if w.Code != 200 || seenHost != "lab.example" || seenLabel != "" || seenRun != "" || seenBody != `{"note":"private-body"}` {
+		t.Fatalf("unexpected forwarding: code=%d host=%q label=%q run=%q body=%q", w.Code, seenHost, seenLabel, seenRun, seenBody)
+	}
+	if ev.RunID != "run_123" || len(ev.RuleMeta) == 0 {
+		t.Fatalf("missing run_id or rule_meta: run=%q meta=%d", ev.RunID, len(ev.RuleMeta))
+	}
+	raw, _ := json.Marshal(ev)
+	for _, secret := range []string{"private-body", "super-secret-cookie", "should-not-appear"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("event leaked %q: %s", secret, raw)
+		}
+	}
+
+	// Duplicate X-Trace-ID => 400.
+	dup := httptest.NewRequest("GET", "/api/v1/profile", nil)
+	dup.Header.Add("X-Trace-ID", "a")
+	dup.Header.Add("X-Trace-ID", "b")
+	wd := httptest.NewRecorder()
+	h.ServeHTTP(wd, dup)
+	if wd.Code != 400 {
+		t.Fatalf("expected 400 for duplicate X-Trace-ID, got %d", wd.Code)
+	}
+
+	// >1 MiB body => 413 and verdict=error.
+	big := httptest.NewRequest("POST", "/api/v1/orders", strings.NewReader(strings.Repeat("x", (1<<20)+1)))
+	big.Header.Set("X-Trace-ID", "too-big")
+	wb := httptest.NewRecorder()
+	h.ServeHTTP(wb, big)
+	evBig := <-events
+	if wb.Code != 413 || evBig.Verdict != "error" {
+		t.Fatalf("expected 413/error for oversized body, got %d/%s", wb.Code, evBig.Verdict)
+	}
+}
+
+func TestConcurrentReloadAndStats(t *testing.T) {
+	v1 := `SecRule REQUEST_HEADERS:X-RuleGate-Demo "@streq v1" "id:100002,phase:1,deny,status:403,log"`
+	v2 := `SecRule REQUEST_HEADERS:X-RuleGate-Demo "@streq v2" "id:100002,phase:1,deny,status:403,log"`
+	e, path := loadTempEngine(t, v1)
+	ver1 := e.current.Load().version
+	var stats telemetryStats
+	admin := adminHandler("canary", path, e, &stats)
+	events := make(chan event, 2) // Intentionally tiny to trigger queue_full under burst.
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	h := gateway("canary", e, events, &stats, ok)
+
+	// Invalid reload increments policy_reload_rejected and preserves ver1.
+	writePolicyAtomic(t, path, "BadDirective xyz")
+	rwBad := httptest.NewRecorder()
+	admin.ServeHTTP(rwBad, httptest.NewRequest("POST", "/_/reload", nil))
+	if rwBad.Code != 422 || e.current.Load().version != ver1 {
+		t.Fatalf("invalid reload did not return 422 and keep version: code=%d", rwBad.Code)
+	}
+
+	writePolicyAtomic(t, path, v2)
+	var wg sync.WaitGroup
+	errs := make(chan error, 100)
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 8 {
+				req := httptest.NewRequest("GET", "/api/v1/profile", nil)
+				req.Host = "lab.example"
+				req.Header.Set("X-Trace-ID", fmt.Sprintf("g%d-%d", id, i))
+				req.Header.Set("X-RuleGate-Demo", "v2")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != 200 && w.Code != 403 {
+					errs <- fmt.Errorf("unexpected status %d", w.Code)
+				}
+			}
+		}(g)
+	}
+	rwOK := httptest.NewRecorder()
+	admin.ServeHTTP(rwOK, httptest.NewRequest("POST", "/_/reload", nil))
+	if rwOK.Code != 200 || e.current.Load().version == ver1 {
+		t.Fatalf("valid reload failed: code=%d", rwOK.Code)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	sw := httptest.NewRecorder()
+	admin.ServeHTTP(sw, httptest.NewRequest("GET", "/stats", nil))
+	var snap statsSnapshot
+	if err := json.Unmarshal(sw.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.PolicyReloadOK != 1 || snap.PolicyReloadRejected != 1 || snap.QueueFull == 0 {
+		t.Fatalf("unexpected stats snapshot: %+v", snap)
 	}
 }

@@ -36,7 +36,7 @@ services:
   canary:
     <<: *node
     environment: {NODE: canary}
-    volumes: ["./policies/canary:/policy:ro"]
+    volumes: ["${RULEGATE_CANARY_POLICY_DIR:-./policies/canary}:/policy:ro"]
     networks: [edge, shadow, telemetry]
   app:
     <<: *python

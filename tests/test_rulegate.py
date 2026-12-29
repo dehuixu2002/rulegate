@@ -41,8 +41,12 @@ class Correlation(unittest.TestCase):
     def test_retries(self):
         self.assertTrue(self.push().json()["inserted"])
         self.assertFalse(self.push().json()["inserted"])
+        self.assertEqual(self.read().json()["conflicts"], {})
         self.assertEqual(self.push(verdict="block").status_code, 409)
-        self.assertEqual(self.read().json()["events"]["baseline"]["verdict"], "allow")
+        self.assertEqual(self.push(verdict="block").status_code, 409)
+        rec = self.read().json()
+        self.assertEqual(rec["events"]["baseline"]["verdict"], "allow")
+        self.assertEqual(rec["conflicts"], {"baseline": 2})
 
     def test_invalid(self):
         self.push()
@@ -56,8 +60,24 @@ class Correlation(unittest.TestCase):
 
     def test_validation(self):
         for bad in (dict(body="private"), dict(trace_id="..?"), dict(node="other"),
-                    dict(waf_eval_us=-1), dict(rule_ids=["oops"])):
+                    dict(waf_eval_us=-1), dict(rule_ids=["oops"]),
+                    dict(run_id="../bad"), dict(inbound_anomaly_score=-1),
+                    dict(rule_meta=[dict(id=1, phase=1, severity=2, tags=["secret=val"])]),
+                    dict(rule_meta=[dict(id=1, phase=1, severity=2, message="leak")])):
             self.assertEqual(self.push(**bad).status_code, 422)
+
+    def test_redacted_metadata_and_run_id(self):
+        meta = [dict(id=920230, phase=2, severity=4, tags=["paranoia-level/2", "attack-protocol", "OWASP_CRS"])]
+        resp = self.push(run_id="run-01", inbound_anomaly_score=6, rule_meta=meta)
+        self.assertEqual(resp.status_code, 200)
+        # Identical retry remains idempotent without recording a conflict.
+        retry = self.push(run_id="run-01", inbound_anomaly_score=6, rule_meta=meta)
+        self.assertFalse(retry.json()["inserted"])
+        self.assertEqual(self.read().json()["conflicts"], {})
+        # Different run_id on same (trace, node) triggers 409 and records conflict.
+        reuse = self.push(run_id="run-02", inbound_anomaly_score=6, rule_meta=meta)
+        self.assertEqual(reuse.status_code, 409)
+        self.assertEqual(self.read().json()["conflicts"], {"baseline": 1})
 
     def test_persistence(self):
         self.push()
@@ -71,8 +91,15 @@ class Isolation(unittest.TestCase):
     def test_sink(self):
         with TestClient(sink) as shadow, TestClient(app) as primary:
             path = "/api/v1/orders"
-            self.assertEqual(shadow.post(path).status_code, 204)
-            self.assertEqual(primary.post(path).json(), {"served_by": "primary"})
+            before = primary.get("/_stats").json()
+            self.assertEqual(shadow.post(path, content=b'{"a":1}').status_code, 204)
+            self.assertEqual(primary.get("/_stats").json()["requests_total"], before["requests_total"])
+            self.assertEqual(primary.post(path, content=b'{"a":1}').json(), {"served_by": "primary"})
+            after = primary.get("/_stats").json()
+            self.assertEqual(after["requests_total"], before["requests_total"] + 1)
+            self.assertEqual(after["last_body_bytes"], len(b'{"a":1}'))
+            self.assertEqual(after["corpus_label_seen_total"], before["corpus_label_seen_total"])
+            self.assertEqual(shadow.get("/_stats").status_code, 404)
 
     def test_networks(self):
         services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]

@@ -8,4 +8,5 @@ __pycache__/
 .idea/
 .vscode/
 reports/
+/docs/iterations/README.md
 waf-node/waf-node

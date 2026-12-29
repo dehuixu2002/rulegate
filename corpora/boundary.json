@@ -1,0 +1,15 @@
+{
+  "name": "boundary",
+  "kind": "synthetic_pipeline_check",
+  "description": "Small deterministic boundary corpus combining benign API routes, harmless X-RuleGate-Demo marker, and harmless OWASP CRS PL2 protocol triggers. Not a real exploit corpus.",
+  "items": [
+    {"label": "benign", "method": "GET", "route": "profile", "path": "/api/v1/profile", "note": "clean profile read"},
+    {"label": "benign", "method": "GET", "route": "search", "path": "/api/v1/search?q=books", "note": "clean search query"},
+    {"label": "benign", "method": "POST", "route": "orders", "path": "/api/v1/orders", "body": "{\"item\":\"notebook\",\"qty\":1}", "note": "clean JSON order"},
+    {"label": "benign", "method": "POST", "route": "articles", "path": "/api/v1/articles", "body": "{\"title\":\"release-notes\"}", "note": "clean JSON article"},
+    {"label": "attack", "method": "POST", "route": "orders", "path": "/api/v1/orders", "headers": {"X-RuleGate-Demo": "block"}, "body": "{\"note\":\"marker\"}", "note": "harmless pipeline marker (rule 100002)"},
+    {"label": "attack", "method": "GET", "route": "search", "path": "/api/v1/search?a=%2520&b=%2520", "note": "harmless CRS PL2 double-encoding trigger (rule 920230)"},
+    {"label": "attack", "method": "GET", "route": "search", "path": "/api/v1/search?a=%2520", "headers": {"Range": "bytes=0-1,2-3,4-5,6-7,8-9,10-11"}, "note": "harmless CRS PL2 range+encoding trigger (920200+920230)"},
+    {"label": "attack", "method": "POST", "route": "orders", "path": "/api/v1/orders", "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": "a=%2520&b=%2520", "note": "harmless CRS PL2 form body double-encoding (rule 920230)"}
+  ]
+}
