@@ -1,0 +1,3 @@
+-r control-plane/requirements.txt
+httpx2==2.18.1
+PyYAML==6.0.4

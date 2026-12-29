@@ -1,0 +1,61 @@
+name: rulegate
+x-node: &node
+  build: ./waf-node
+  depends_on:
+    control: {condition: service_healthy}
+  read_only: true
+  tmpfs: [/tmp]
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/healthz"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+x-python: &python
+  build: ./control-plane
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz',timeout=2)"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+services:
+  edge:
+    image: envoyproxy/envoy:v1.38.1
+    volumes: ["./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro"]
+    ports: ["127.0.0.1:10000:10000"]
+    networks: [edge]
+    depends_on:
+      baseline: {condition: service_healthy}
+      canary: {condition: service_healthy}
+      app: {condition: service_healthy}
+      sink: {condition: service_healthy}
+  baseline:
+    <<: *node
+    environment: {NODE: baseline}
+    volumes: ["./policies/baseline:/policy:ro"]
+    networks: [edge, primary, telemetry]
+  canary:
+    <<: *node
+    environment: {NODE: canary}
+    volumes: ["./policies/canary:/policy:ro"]
+    networks: [edge, shadow, telemetry]
+  app:
+    <<: *python
+    command: ["upstreams:app", "--host", "0.0.0.0", "--no-access-log"]
+    networks: [primary]
+  sink:
+    <<: *python
+    command: ["upstreams:sink", "--host", "0.0.0.0", "--no-access-log"]
+    networks: [shadow]
+  control:
+    <<: *python
+    environment: {DB_PATH: /data/traces.sqlite}
+    volumes: ["events:/data"]
+    ports: ["127.0.0.1:18080:8000"]
+    networks: [telemetry]
+networks:
+  edge: {}
+  primary: {internal: true}
+  shadow: {internal: true}
+  telemetry: {}
+volumes:
+  events: {}

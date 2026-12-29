@@ -1,0 +1,56 @@
+static_resources:
+  listeners:
+    - name: public
+      address:
+        socket_address: {address: 0.0.0.0, port_value: 10000}
+      per_connection_buffer_limit_bytes: 2097152
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: rulegate
+                generate_request_id: true
+                route_config:
+                  name: lab
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"]
+                      request_headers_to_remove: ["x-corpus-label"]
+                      routes:
+                        - match: {prefix: "/api/v1/"}
+                          route:
+                            cluster: baseline
+                            timeout: 5s
+                            request_mirror_policies:
+                              - cluster: canary
+                                disable_shadow_host_suffix_append: true
+                        - match: {prefix: "/"}
+                          direct_response: {status: 404}
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: baseline
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: baseline
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: baseline, port_value: 8080}
+    - name: canary
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: canary
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: canary, port_value: 8080}
