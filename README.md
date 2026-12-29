@@ -16,6 +16,13 @@ flowchart TD
     Control --> DB[(SQLite WAL)]
 ```
 
+## Try the collector offline
+
+With Python 3.13, run `make setup` once to install dependencies, then `make demo`.
+This sends synthetic events through the actual FastAPI routes in a temporary SQLite database.
+The example deliberately delivers the canary first. The timings and WAF verdicts are fixtures.
+No Docker, network access or persistent data is needed after setup.
+
 ## Run the lab
 
 Use Docker Compose v2, Make and Python 3.13. Go tests run during the image build. The initial build needs access to the public image and package registries.
