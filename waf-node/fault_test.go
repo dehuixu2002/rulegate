@@ -95,7 +95,7 @@ func TestShapeHeaderIsolation(t *testing.T) {
 	engine, _ := loadTempEngine(t, `SecAction "id:100001,phase:1,pass,nolog"`)
 	r := httptest.NewRequest("GET", "/api/v1/profile", nil)
 	r.Header.Set("X-Trace-ID", "opaque")
-	r.Header.Set("X-RuleGate-Shape", "article-body")
+	r.Header.Set("X-RuleGate-Shape", "POST:/api/v1/articles:body")
 	called := false
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true

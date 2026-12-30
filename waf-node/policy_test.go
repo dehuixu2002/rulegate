@@ -276,12 +276,80 @@ func TestConcurrentReloadAndStats(t *testing.T) {
 	}
 }
 
-func TestDemoShape(t *testing.T) {
+func TestConfiguredShape(t *testing.T) {
+	old, hash := routes, routeHash
+	t.Cleanup(func() { routes, routeHash = old, hash })
+	path := filepath.Join(t.TempDir(), "routes.json")
+	raw := `{"version":1,"routes":[
+		{"id":"notes","method":"PATCH","path":"/api/v1/notes","media":["application/json"],"fields":["text","summary"],"status":200},
+		{"id":"form","method":"PATCH","path":"/api/v1/form","media":["application/x-www-form-urlencoded"],"fields":["text"],"status":200}
+	]}`
+	configure := func(config string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := loadRoutes(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configure(raw)
+	base := "/api/v1/notes"
+	good := `{"text":"ok"}`
+	for _, tc := range []struct{ method, path, body, want string }{
+		{"PATCH", base, good, "PATCH:/api/v1/notes:text"},
+		{"PATCH", base, `{"summary":"ok"}`, "PATCH:/api/v1/notes:summary"},
+		{"POST", base, good, "other"},
+		{"PATCH", base + "?", good, "other"},
+		{"PATCH", "/api/v1/%6eotes", good, "other"},
+		{"PATCH", "/api/v1/form", good, "other"},
+		{"PATCH", base, `{"unknown":"ok"}`, "other"},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Header.Set("Content-Type", "application/json")
+		if got := requestShape(r, []byte(tc.body)); got != tc.want {
+			t.Errorf("shape %q, want %q", got, tc.want)
+		}
+	}
+	configure(strings.Replace(raw, `"text","summary"`, `"detail"`, 1))
+	r := httptest.NewRequest("PATCH", base, nil)
+	r.Header.Set("Content-Type", "application/json")
+	if requestShape(r, []byte(good)) != "other" || requestShape(r, []byte(`{"detail":"ok"}`)) != "PATCH:/api/v1/notes:detail" {
+		t.Error("field change did not follow config")
+	}
+
+	// A policy can consume the token without a route-specific Go branch.
+	e, _ := loadTempEngine(t, `SecRule TX:rulegate_shape "@streq PATCH:/api/v1/notes:detail" "id:100090,phase:1,deny,status:403,nolog"`)
+	r.Header.Set("X-RuleGate-Shape", "PATCH:/api/v1/notes:detail")
+	for _, tc := range []struct {
+		body  string
+		match bool
+	}{
+		{good, false}, {`{"detail":"ok"}`, true}, {good, false},
+	} {
+		var ev event
+		e.current.Load().inspect(r, []byte(tc.body), &ev)
+		if slices.Contains(ev.Rules, 100090) != tc.match {
+			t.Fatal("transaction shape missing, spoofed or reused")
+		}
+	}
+}
+
+func TestStrictShape(t *testing.T) {
+	old, hash := routes, routeHash
+	t.Cleanup(func() { routes, routeHash = old, hash })
+	path := filepath.Join(t.TempDir(), "routes.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"routes":[{"id":"articles","method":"POST","path":"/api/v1/articles","media":["application/json"],"fields":["body"],"status":200}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadRoutes(path); err != nil {
+		t.Fatal(err)
+	}
 	r := httptest.NewRequest("POST", "/api/v1/articles", nil)
 	r.Header.Set("Content-Type", "application/json")
-	shape := func(body string) string { return demoShape(r, []byte(body)) }
+	shape := func(body string) string { return requestShape(r, []byte(body)) }
 	const good = `{"body":"ok"}`
-	if shape(good) != "article-body" {
+	if shape(good) != "POST:/api/v1/articles:body" {
 		t.Fatal("valid shape rejected")
 	}
 	for _, s := range []string{`{"body":1}`, `{"body":{}}`, `{"body":"ok","body":"ok"}`, good + "{}", `{"body":"ok","title":""}`, `{"body":"ok"`} {

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	crs "github.com/corazawaf/coraza-coreruleset/v4"
 	"github.com/corazawaf/coraza/v3"
@@ -38,7 +39,6 @@ type ruleMeta struct {
 
 type policy struct {
 	waf     coraza.WAF
-	demo    bool
 	version string
 }
 
@@ -70,7 +70,7 @@ func (e *engine) load(path string) error {
 	}
 	identity, _ := json.Marshal([]string{"rulegate-v2", modules, directives})
 	version := fmt.Sprintf("%x", sha256.Sum256(identity))
-	e.current.Store(&policy{waf: waf, version: version, demo: strings.Contains(string(raw), "# rulegate-lab-demo-v1")})
+	e.current.Store(&policy{waf: waf, version: version})
 	return nil
 }
 
@@ -103,12 +103,13 @@ func readInboundAnomalyScore(tx any) *int {
 	return &score
 }
 
-// Expose only shape, never a matched value. The lab engine still evaluates
-// the actual arguments. Reject duplicate, extra and nested JSON fields.
-func demoShape(r *http.Request, body []byte) string {
-	if r.Method != "POST" || r.URL.RequestURI() != "/api/v1/articles" ||
-		len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" ||
-		len(r.Header.Values("X-Lab-Marker")) != 0 {
+// Return only a precomputed configuration token, never request data.
+// RequestURI includes queries and preserves escaped paths, so neither can
+// qualify for an exact path exception.
+func requestShape(r *http.Request, body []byte) string {
+	fields := routes[r.Method+" "+r.URL.RequestURI()].jsonShapes
+	if len(fields) == 0 || len(r.Header.Values("Content-Type")) != 1 ||
+		r.Header.Get("Content-Type") != "application/json" || !utf8.Valid(body) {
 		return "other"
 	}
 	d := json.NewDecoder(bytes.NewReader(body))
@@ -117,7 +118,8 @@ func demoShape(r *http.Request, body []byte) string {
 		return "other"
 	}
 	key, err := d.Token()
-	if err != nil || key != "body" {
+	field, ok := key.(string)
+	if err != nil || !ok || fields[field] == "" {
 		return "other"
 	}
 	v, err := d.Token()
@@ -128,7 +130,7 @@ func demoShape(r *http.Request, body []byte) string {
 	if err != nil || end != json.Delim('}') || d.Decode(new(any)) != io.EOF {
 		return "other"
 	}
-	return "article-body"
+	return fields[field]
 }
 
 func (p *policy) inspect(r *http.Request, body []byte, ev *event) {
@@ -178,8 +180,10 @@ func (p *policy) inspect(r *http.Request, body []byte, ev *event) {
 	}
 	tx.SetServerName(host)
 	tx.AddRequestHeader("Host", r.Host)
-	if p.demo {
-		tx.AddRequestHeader("X-RuleGate-Shape", demoShape(r, body))
+	if shape := requestShape(r, body); shape != "other" {
+		if state, ok := tx.(plugintypes.TransactionState); ok {
+			state.Variables().TX().Set("rulegate_shape", []string{shape})
+		}
 	}
 	for key, values := range r.Header {
 		if strings.EqualFold(key, "X-RuleGate-Shape") {

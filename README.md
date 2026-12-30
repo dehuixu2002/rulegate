@@ -2,7 +2,9 @@
 
 Compare two Web Application Firewall policies against the same HTTP request. Envoy returns the baseline response and mirrors a copy to a candidate. Only the baseline can reach the mock business API.
 
-The local lab measures protection, false positives, and latency across two policies. Reports include per-fixture verdict changes, delivery checks, scoped review evidence, and rollback verification.
+The local lab compares protection, false positives, and latency on a sealed revision of paired telemetry. Each Go node batches up to 32 events, validates each acknowledgement and drains its queue on shutdown. The gate can replay its decision offline.
+
+The patch engine is a **fail-closed, finite-template prototype**. It tests one registered lab exception against a 12-case matrix and four held-out cases, then reloads the previous policy and checks the verdicts. Real CRS rule 932236 stays on hold because the available fixtures do not establish field-level protection after a change.
 
 ```mermaid
 flowchart TD
@@ -15,10 +17,15 @@ flowchart TD
     C -->|events| Control
     Control --> DB[(SQLite WAL)]
     Gate[gate_cli.py] -->|manifest + replay| Edge
-    Gate -->|poll + conflicts| Control
+    Gate -->|reserve, read revision, seal| Control
     Gate -->|stats delta| B
     Gate -->|stats delta| C
+    Gate -->|sealed evidence| Plan[Local template verifier]
+    Plan -->|candidate preview| Runner[Host lab supervisor]
+    Runner -->|stage, reload and restore| C
 ```
+
+The host supervisor owns the staged file and uses Compose exec to reach the canary's loopback admin endpoint. The node compiles a policy before swapping it into service. The control container has no Docker socket. This keeps host privileges outside the evidence store and leaves deployment to the operator.
 
 ## Run the acceptance suite
 
@@ -53,7 +60,11 @@ python3 scripts/acceptance.py --release
 
 The release command returns the gate exit code. Make wraps command failures with its own exit status. CI checks the specific expected failure separately from the boundary gate. The PR comparison measures policy differences on one checkout runtime. It does not establish compatibility across application builds. The route hash covers the shared file and the dependency hash identifies the two embedded Coraza modules. Neither authenticates the executable.
 
-Only the lab-owned marker 100031 has a registered candidate. The generator compares no change with a fixed single-field template. Wider scopes are excluded. The trusted shape header is computed inside inspection for an exact JSON request with a single top-level string body. The demo tests the real Coraza rules, including independent marker 100032. Read `plan.json`, `candidate.diff`, `matrix.json`, `demo-comparison.json` and `rollback.json` together. Minimality is limited to this template set. A preservation fixture is a synthetic assertion and contributes to the legacy attack denominator. The title/body matrix supports a field hypothesis for 932236. Automatic changes to CRS remain on hold.
+### How a field qualifies
+
+At startup each WAF builds its route table from `config/routes.json`. A request must match the method and exact path, carry one exact `application/json` content type and contain exactly one declared string field. Queries, duplicate keys, extra fields, nested values and trailing data do not qualify. The WAF sets Coraza's transaction-local `TX:rulegate_shape` to a precomputed `method:path:field` token. For example, the configured orders route yields `POST:/api/v1/orders:memo`. Only configuration text enters this variable. A client-supplied `X-RuleGate-Shape` is discarded.
+
+Restart the nodes to pick up route changes. Adding a field does not grant an exception. The control plane pins the lab corpus and registers only the articles body scope for marker 100031. The candidate requires a positive shape match and absence of the lab marker header. Missing evidence leaves the rule in effect. Independent rule 100032 remains active. Minimality is relative to the registered template set. Inspect `plan.json`, `candidate.diff`, `matrix.json`, `holdout-comparison.json` and `rollback.json` together.
 
 Run directories are exclusive. A completed schema 2 report can be reconstructed from its manifest and observations. Keep those files and `complete.json` together. Digests detect accidental drift. A writer with access to all files can replace the digest too. Offline evaluation only covers the captured revision. Live reads check revision continuity and the CLI checks node instances and delivery counters. Use one replay at a time per project because the counters are shared. Budget overrides and runs without Docker stats are diagnostic. Use a new output directory for each evaluation.
 

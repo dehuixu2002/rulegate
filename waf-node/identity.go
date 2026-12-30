@@ -12,7 +12,12 @@ import (
 	"runtime/debug"
 )
 
-var routes = map[string]string{}
+type routeInfo struct {
+	id         string
+	jsonShapes map[string]string
+}
+
+var routes = map[string]routeInfo{}
 var routeHash string
 var instance = fmt.Sprintf("%x", randomID())
 
@@ -76,7 +81,7 @@ func loadRoutes(path string) error {
 	}
 	ids := map[string]bool{"other": true}
 	paths := map[string]bool{}
-	table := map[string]string{}
+	table := map[string]routeInfo{}
 	for _, r := range config.Routes {
 		if ids[r.ID] || paths[r.Path] || !regexp.MustCompile("^[a-z][a-z0-9_]{0,39}$").MatchString(r.ID) ||
 			!regexp.MustCompile("^/api/v1/[a-z0-9_-]+$").MatchString(r.Path) ||
@@ -99,7 +104,14 @@ func loadRoutes(path string) error {
 		}
 		ids[r.ID] = true
 		paths[r.Path] = true
-		table[r.Method+" "+r.Path] = r.ID
+		entry := routeInfo{id: r.ID}
+		if seen["application/json"] && len(r.Fields) > 0 {
+			entry.jsonShapes = make(map[string]string, len(r.Fields))
+			for _, field := range r.Fields {
+				entry.jsonShapes[field] = r.Method + ":" + r.Path + ":" + field
+			}
+		}
+		table[r.Method+" "+r.Path] = entry
 	}
 	routeHash = fmt.Sprintf("%x", sha256.Sum256(data))
 	routes = table

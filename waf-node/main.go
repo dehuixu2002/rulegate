@@ -118,7 +118,7 @@ func gateway(node string, e *engine, events chan<- event, stats *telemetryStats,
 		r.Header.Del("X-Corpus-Label")
 		r.Header.Del("X-RuleGate-Shape")
 		r.Header.Del("X-RuleGate-Run")
-		route := routes[r.Method+" "+r.URL.EscapedPath()]
+		route := routes[r.Method+" "+r.URL.EscapedPath()].id
 		if route == "" {
 			route = "other"
 		}

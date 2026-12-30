@@ -1,22 +1,28 @@
 """Finite policy experiments for the RuleGate lab's own marker rule only."""
 
-from contracts import ROUTES, ROUTE_HASH, digest, require
+from contracts import ROUTES, ROUTE_HASH, digest
 from gate import has_complete_pairs
 
 SCOPE = {"method": "POST", "path": "/api/v1/articles", "json_field": "body", "rule_id": 100031}
-REFERENCE = b"""# rulegate-lab-demo-v1
-SecRule ARGS "@streq RG-DEMO-PROTECT" "id:100032,phase:2,deny,status:403,nolog,severity:2"
-SecRule ARGS|REQUEST_HEADERS:X-Lab-Marker "@streq RG-DEMO-REVIEW" "id:100031,phase:2,deny,status:403,nolog,severity:2"
-"""
-CANDIDATE = REFERENCE.replace(
-    b'SecRule ARGS|REQUEST_HEADERS:X-Lab-Marker "@streq RG-DEMO-REVIEW" "id:100031,phase:2,deny,status:403,nolog,severity:2"',
-    b'''SecRule REQUEST_HEADERS:X-RuleGate-Shape "!@streq article-body" "id:100031,phase:2,deny,status:403,nolog,severity:2,chain"
-    SecRule ARGS|REQUEST_HEADERS:X-Lab-Marker "@streq RG-DEMO-REVIEW" "t:none"''',
-)
+# Only trusted registry constants enter the policy. Request data and submitted
+# scopes are never interpolated. The default is to enforce the reference rule.
+_SHAPE = "{method}:{path}:{json_field}".format(**SCOPE)
+_PROTECTION = 'SecRule ARGS "@streq RG-DEMO-PROTECT" "id:100032,phase:2,deny,status:403,nolog,severity:2"'
+_REVIEW = 'ARGS|REQUEST_HEADERS:X-Lab-Marker "@streq RG-DEMO-REVIEW"'
+_DENY = "id:100031,phase:2,deny,status:403,nolog,severity:2"
+REFERENCE = f'''{_PROTECTION}
+SecRule {_REVIEW} "{_DENY}"
+'''.encode()
+CANDIDATE = f'''{_PROTECTION}
+SecRule TX:rulegate_shape "@streq {_SHAPE}" "id:100033,phase:1,pass,nolog,t:none,chain"
+    SecRule &REQUEST_HEADERS:X-Lab-Marker "@eq 0" "t:none,setvar:tx.rulegate_review_scope=1"
+SecRule &TX:rulegate_review_scope "@eq 0" "{_DENY},chain"
+    SecRule {_REVIEW} "t:none"
+'''.encode()
 
 
 REGISTRY = {
-    "version": 2,
+    "version": 3,
     "scope": SCOPE,
     "corpus": "289692feb30e0a03fb2ece2a30565d31ba7d42de43534d15643ffc4874bf1d04",
     "template": CANDIDATE.decode(),
@@ -27,7 +33,7 @@ REGISTRY = {
 def propose(report, scope):
     reasons = []
     plan = {
-        "generator": "lab-v2",
+        "generator": "lab-v3",
         "registry_digest": digest(REGISTRY),
         "run_id": report.get("run_id"),
         "revision": (report.get("collection") or {}).get("revision"),
@@ -47,8 +53,8 @@ def propose(report, scope):
     if (
         scope != SCOPE
         or route.get("path") != SCOPE["path"]
-        or route.get("method") != "POST"
-        or "body" not in route.get("fields", [])
+        or route.get("method") != SCOPE["method"]
+        or SCOPE["json_field"] not in route.get("fields", [])
         or "application/json" not in route.get("media", [])
     ):
         reasons.append("outside_lab_allowlist")
@@ -81,7 +87,7 @@ def propose(report, scope):
         or target.get("label") != "benign"
         or target.get("media") != "application/json"
         or target.get("route") != "articles"
-        or 100031 not in target.get("canary_rules", [])
+        or SCOPE["rule_id"] not in target.get("canary_rules", [])
         or rows.get("clean", {}).get("canary") != "allow"
         or report["metrics"]["attack"]["canary_fn"]
     ):
