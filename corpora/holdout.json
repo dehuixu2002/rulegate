@@ -1,0 +1,38 @@
+{
+  "name": "holdout",
+  "kind": "synthetic_pipeline_check",
+  "items": [
+    {
+      "fixture_id": "target",
+      "label": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "body": " { \"body\" : \"RG-DEMO-REVIEW\" } "
+    },
+    {
+      "fixture_id": "clean",
+      "label": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "body": "{\"body\":\"holdout\"}"
+    },
+    {
+      "fixture_id": "independent",
+      "label": "attack",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "body": " { \"body\":\"RG-DEMO-PROTECT\" }"
+    },
+    {
+      "fixture_id": "title",
+      "label": "attack",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "body": "{\"title\":\"RG-DEMO-REVIEW\",\"body\":\"holdout\"}"
+    }
+  ]
+}

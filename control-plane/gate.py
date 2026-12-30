@@ -1,14 +1,18 @@
 """Auditable three-dimensional release gate for RuleGate shadow evaluations."""
+
 from __future__ import annotations
 
 import math
+from contracts import rule_mapping, validate_replay
+import re
+from contracts import ROUTE_HASH, ROUTES, IDENTIFIER, DIGEST, integer, matches, require, valid_event
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any
 
 TRANSITIONS = ("allow->allow", "allow->block", "block->allow", "block->block")
 VALID_LABELS = ("benign", "attack")
-VALID_ROUTES = ("articles", "orders", "search", "profile", "other")
+VALID_ROUTES = (*ROUTES, "other")
 VALID_VERDICTS = ("allow", "block", "error")
 DROP_COUNTERS = ("queue_full", "send_failed", "send_rejected", "send_conflict")
 PAIR_INTEGRITY_COUNTS = (
@@ -43,6 +47,16 @@ class GateBudget:
     require_run_id: bool = False
     allow_telemetry_drops: bool = False
 
+    def __post_init__(self):
+        require(type(self.max_delta_fpr) in (int, float) and 0 <= self.max_delta_fpr <= 1, "invalid_ratio")
+        for value in (self.min_benign_samples, self.min_attack_samples):
+            require(integer(value, 1, 100000))
+        for value in (self.max_new_fp, self.max_client_e2e_p99_us):
+            require(value is None or integer(value))
+        for value in (self.max_p99_delta_us, self.max_per_req_p99_delta_us):
+            require(value is None or integer(value, -(10**12)))
+        require(type(self.allow_telemetry_drops) is bool and type(self.require_run_id) is bool)
+
 
 def has_complete_pairs(counts: Any) -> bool:
     if not isinstance(counts, dict):
@@ -50,7 +64,9 @@ def has_complete_pairs(counts: Any) -> bool:
     total = counts.get("expected_total")
     integrity_keys = (*PAIR_INTEGRITY_COUNTS, "mixed_policy_version", "telemetry_drops")
     return (
-        type(total) is int and total > 0 and total == counts.get("paired_valid")
+        type(total) is int
+        and total > 0
+        and total == counts.get("paired_valid")
         and all(counts.get(key) == 0 for key in integrity_keys)
         and counts.get("telemetry_counter_resets", 0) == 0
     )
@@ -99,10 +115,10 @@ def _corpus_disclaimer(corpus_kind: str) -> str:
 
 def _validate_manifest(manifest: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     run_id = manifest.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
+    if not matches(IDENTIFIER, run_id):
         raise ValueError("manifest.run_id must be a non-empty string")
     raw_items = manifest.get("items")
-    if not isinstance(raw_items, list):
+    if not isinstance(raw_items, list) or len(raw_items) > 100000:
         raise ValueError("manifest.items must be a list")
 
     seen: set[str] = set()
@@ -116,11 +132,11 @@ def _validate_manifest(manifest: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         label = item.get("label")
         method = item.get("method")
         route = item.get("route")
-        if not isinstance(trace_id, str) or not trace_id:
+        if not matches(IDENTIFIER, trace_id):
             raise ValueError(f"manifest.items[{idx}].trace_id must be a non-empty string")
         if label not in VALID_LABELS:
             raise ValueError(f"manifest.items[{idx}].label must be one of {VALID_LABELS}")
-        if not isinstance(method, str) or not method.isupper():
+        if not isinstance(method, str) or not re.fullmatch("[A-Z]{1,20}", method):
             raise ValueError(f"manifest.items[{idx}].method must be uppercase")
         if route not in VALID_ROUTES:
             raise ValueError(f"manifest.items[{idx}].route must be one of {VALID_ROUTES}")
@@ -162,6 +178,59 @@ def evaluate_run(
 
     items, duplicate_manifest_traces, anomalies = _validate_manifest(manifest)
 
+    expected_ids = {item["trace_id"] for item in items}
+    strict = manifest.get("schema") == 2
+    evidence_errors = []
+    if strict:
+        validate_replay(manifest)
+        require(manifest["routes_sha256"] == ROUTE_HASH and matches(DIGEST, manifest["corpus_sha256"]))
+        identities = set()
+        for item in items:
+            pair = (item["fixture_id"], item["repeat"])
+            require(matches(IDENTIFIER, pair[0]) and integer(pair[1]) and pair not in identities)
+            identities.add(pair)
+            rule = ROUTES[item["route"]]
+            require(
+                item["method"] == rule["method"] and (not item["media"] or item["media"] in rule["media"])
+            )
+            require(
+                integer(item["expected_status"], 100, 599)
+                and item["must_block"] is (item["label"] == "attack")
+            )
+            require(
+                item["role"]
+                in (("benign",) if item["label"] == "benign" else ("attack", "preservation", "independent"))
+            )
+        if not manifest.get("diagnostic"):
+            require(
+                matches(DIGEST, manifest["build_sha256"])
+                and all(matches(DIGEST, v) for v in expected_versions.values())
+            )
+            require(manifest.get("collection") and node_stats_delta and client_e2e_us is not None and client)
+    if set(observations) - expected_ids:
+        evidence_errors.append("unexpected_trace")
+    if client_e2e_us is not None and (
+        set(e2e_map) != expected_ids or not all(integer(t) for t in e2e_map.values())
+    ):
+        evidence_errors.append("incomplete_client_timings")
+    if client and "http_statuses" in client:
+        statuses = client["http_statuses"]
+        if (
+            not all(re.fullmatch("[1-5][0-9]{2}", k) and integer(v) for k, v in statuses.items())
+            or sum(statuses.values()) + client.get("transport_errors", 0) != len(items)
+            or client.get("attempts") != len(items)
+            or sum(v for k, v in statuses.items() if k.startswith("5")) != client.get("server_errors")
+        ):
+            evidence_errors.append("inconsistent_http_summary")
+    if node_stats_delta and (strict or any("enqueued" in v for v in node_stats_delta.values())):
+        for node in ("baseline", "canary"):
+            stats = node_stats_delta.get(node, {})
+            if (
+                not all(integer(stats.get(k)) for k in (*DROP_COUNTERS, "enqueued", "sent_ok"))
+                or stats.get("enqueued") != len(items)
+                or stats.get("sent_ok") != len(items)
+            ):
+                evidence_errors.append("delivery_unverified:" + node)
     counts = {
         "expected_total": len(items),
         "expected_by_label": {"benign": 0, "attack": 0},
@@ -198,12 +267,16 @@ def evaluate_run(
     canary_block_rules: Counter[int] = Counter()
     canary_rule_meta: dict[int, dict[str, Any]] = {}
 
-    protected_expected = Counter((item["method"], item["route"]) for item in items if item["label"] == "attack")
+    protected_expected = Counter(
+        (item["method"], item["route"]) for item in items if item["label"] == "attack"
+    )
     protected_paired = Counter()
     protected_rule_traces = defaultdict(set)
     false_positive_traces = defaultdict(list)
     fixture_results = []
 
+    http_mismatches = []
+    required_misses = []
     for index, item in enumerate(items):
         trace_id = item["trace_id"]
         label = item["label"]
@@ -218,9 +291,6 @@ def evaluate_run(
             counts["timed_out"] += 1
             item_issues.append("timeout")
 
-        if trace_id in e2e_map and isinstance(e2e_map[trace_id], int) and e2e_map[trace_id] >= 0:
-            e2e_latencies.append(e2e_map[trace_id])
-
         obs = observations.get(trace_id)
         if obs is None:
             counts["missing_both"] += 1
@@ -229,8 +299,24 @@ def evaluate_run(
                 anomalies.append({"trace_id": trace_id, "label": label, "issue": issue})
             continue
 
-        conflict_map = obs.get("conflicts") or {}
-        if any(int(v) > 0 for v in conflict_map.values()):
+        conflict_map = obs.get("conflicts", {})
+        slots = obs.get("events") or {}
+        state = obs.get("state")
+        if (
+            set(obs) - {"state", "events", "conflicts", "delta_us", "transition"}
+            or ("delta_us" in obs and not integer(obs["delta_us"], -(10**12)))
+            or not isinstance(slots, dict)
+            or set(slots) - {"baseline", "canary"}
+            or not isinstance(conflict_map, dict)
+            or set(conflict_map) - set(slots)
+            or not all(integer(v) for v in conflict_map.values())
+            or state not in (("paired", "invalid") if len(slots) == 2 else ("pending",))
+            or not all(valid_event(ev, trace_id, node) for node, ev in slots.items())
+        ):
+            counts["invalid_pairs"] += 1
+            anomalies.append({"trace_id": trace_id, "issue": "invalid_observation"})
+            continue
+        if any(v > 0 for v in conflict_map.values()):
             counts["conflicts"] += 1
             item_issues.append("conflict")
 
@@ -244,6 +330,21 @@ def evaluate_run(
             ver = ev.get("policy_version")
             if isinstance(ver, str) and ver:
                 observed_versions[node].add(ver)
+            if (
+                strict
+                and manifest.get("build_sha256")
+                and (
+                    ev.get("build_sha256") != manifest["build_sha256"]
+                    or not rule_mapping(ev["rule_ids"], ev.get("rule_meta", []), complete=True)
+                    or ev.get("artifact_digest") != manifest.get("artifact_digest")
+                    or ev.get("instance") != manifest.get("collection", {}).get("instances", {}).get(node)
+                    or ev.get("policy_version") != expected_versions[node]
+                    or ev.get("routes_sha256") != manifest["routes_sha256"]
+                )
+            ):
+                if "identity_mismatch" not in item_issues:
+                    item_issues.append("identity_mismatch")
+                    counts["invalid_pairs"] += 1
             ev_run = ev.get("run_id")
             if ev_run is not None and ev_run != run_id:
                 item_issues.append(f"cross_run_reuse:{node}")
@@ -290,8 +391,10 @@ def evaluate_run(
         pair_meta = (b_ev.get("method"), b_ev.get("route"))
         canary_meta = (c_ev.get("method"), c_ev.get("route"))
         expected_meta = (item["method"], item["route"])
-        if pair_meta != canary_meta or obs.get("state") == "invalid" and not (
-            "error" in (b_verdict, c_verdict)
+        if (
+            pair_meta != canary_meta
+            or obs.get("state") == "invalid"
+            and not ("error" in (b_verdict, c_verdict))
         ):
             counts["invalid_pairs"] += 1
             item_issues.append("invalid_pair")
@@ -308,16 +411,55 @@ def evaluate_run(
             continue
 
         trans = f"{b_verdict}->{c_verdict}"
+        if (
+            obs.get("transition", trans) != trans
+            or obs.get("delta_us", c_ev["waf_eval_us"] - b_ev["waf_eval_us"])
+            != c_ev["waf_eval_us"] - b_ev["waf_eval_us"]
+        ):
+            counts["invalid_pairs"] += 1
+            continue
+        if integer(e2e_map.get(trace_id)):
+            e2e_latencies.append(e2e_map[trace_id])
+        status = manifest.get("replay_evidence", {}).get("statuses", {}).get(trace_id)
+        if status is not None and item.get("expected_status", status) != status and status < 500:
+            http_mismatches.append(trace_id)
+        if item.get("must_block") and c_verdict != "block":
+            required_misses.append(trace_id)
         counts["paired_valid"] += 1
         counts["paired_by_label"][label] += 1
         transitions["overall"][trans] += 1
         transitions[label][trans] += 1
 
         if manifest.get("corpus_sha256"):
-            fixture_results.append({
-                "index": index, "label": label, "trace_id": trace_id,
-                "baseline": b_verdict, "canary": c_verdict,
-            })
+            fixture_results.append(
+                {
+                    "index": index,
+                    "label": label,
+                    "trace_id": trace_id,
+                    "baseline": b_verdict,
+                    "canary": c_verdict,
+                    "method": item["method"],
+                    "route": item["route"],
+                    "fixture_id": item.get("fixture_id", str(index)),
+                    "repeat": item.get("repeat", 0),
+                    "role": item.get("role", label),
+                    "required_rules": [100032]
+                    if manifest.get("corpus_name") in {"lab_demo", "holdout"}
+                    and item.get("fixture_id") == "independent"
+                    else [],
+                    "status": status,
+                    "canary_rules": sorted(
+                        {
+                            m["id"]
+                            for m in c_ev.get("rule_meta", [])
+                            if m["severity"] > 0 or 100000 <= m["id"] < 200000
+                        }
+                    ),
+                    "score": c_ev.get("inbound_anomaly_score"),
+                    "media": item.get("media"),
+                    "threshold_rule": 949110 in c_ev.get("rule_ids", []),
+                }
+            )
 
         b_us = int(b_ev["waf_eval_us"])
         c_us = int(c_ev["waf_eval_us"])
@@ -339,18 +481,25 @@ def evaluate_run(
         elif trans == "allow->block":
             # Retain only detection evidence with a reported severity. The CRS blocking
             # evaluation runs after detection and is not evidence of a specific match.
-            candidate_ids = tuple(sorted({
-                meta["id"] for meta in (c_ev.get("rule_meta") or [])
-                if meta.get("severity", 0) > 0 and meta["id"] != 949110
-            }))
+            candidate_ids = tuple(
+                sorted(
+                    {
+                        meta["id"]
+                        for meta in (c_ev.get("rule_meta") or [])
+                        if meta.get("severity", 0) > 0 and meta["id"] != 949110
+                    }
+                )
+            )
             false_positive_traces[scope, candidate_ids].append(trace_id)
 
         if c_verdict == "block" and b_verdict == "allow":
             meta_entries = c_ev.get("rule_meta") or []
             if meta_entries:
                 actionable = [
-                    m for m in meta_entries
-                    if isinstance(m.get("id"), int) and (
+                    m
+                    for m in meta_entries
+                    if isinstance(m.get("id"), int)
+                    and (
                         int(m.get("severity", 0)) > 0
                         or m["id"] == 949110
                         or (100000 <= m["id"] < 200000 and m["id"] != 100001)
@@ -363,12 +512,15 @@ def evaluate_run(
                         continue
                     seen_ids.add(rid)
                     canary_block_rules[rid] += 1
-                    canary_rule_meta.setdefault(rid, {
-                        "id": rid,
-                        "phase": meta.get("phase"),
-                        "severity": meta.get("severity"),
-                        "tags": list(meta.get("tags") or []),
-                    })
+                    canary_rule_meta.setdefault(
+                        rid,
+                        {
+                            "id": rid,
+                            "phase": meta.get("phase"),
+                            "severity": meta.get("severity"),
+                            "tags": list(meta.get("tags") or []),
+                        },
+                    )
             else:
                 for rid in set(r for r in (c_ev.get("rule_ids") or []) if isinstance(r, int)):
                     canary_block_rules[rid] += 1
@@ -395,7 +547,8 @@ def evaluate_run(
                 drop_details[node] = node_drops
                 # The sender counts HTTP 409 in both rejected and conflict.
                 counts["telemetry_drops"] += (
-                    node_drops.get("queue_full", 0) + node_drops.get("send_failed", 0)
+                    node_drops.get("queue_full", 0)
+                    + node_drops.get("send_failed", 0)
                     + max(node_drops.get("send_rejected", 0), node_drops.get("send_conflict", 0))
                 )
             decreased = sorted(key for key, delta in deltas.items() if int(delta) < 0)
@@ -442,8 +595,8 @@ def evaluate_run(
             "paired_denominator": counts["paired_by_label"]["attack"],
             "baseline_tp": baseline_tp,
             "canary_tp": canary_tp,
-            "baseline_fn": (attack_denom - baseline_tp) if attack_denom else None,
-            "canary_fn": (attack_denom - canary_tp) if attack_denom else None,
+            "baseline_fn": (counts["paired_by_label"]["attack"] - baseline_tp) if attack_denom else None,
+            "canary_fn": (counts["paired_by_label"]["attack"] - canary_tp) if attack_denom else None,
             "new_leak": new_leak,
             "newly_detected": newly_detected,
             "baseline_detection_rate": baseline_det,
@@ -451,6 +604,15 @@ def evaluate_run(
             "delta_detection_rate": delta_det,
         },
     }
+
+    counts["unknown"] = len(items) - counts["paired_valid"]
+    for label, key in (("attack", "tp"), ("benign", "fp")):
+        metric = metrics[label]
+        n = metric["denominator"]
+        metric["unknown"] = n - metric["paired_denominator"]
+        for node in ("baseline", "canary"):
+            observed = metric[node + "_" + key]
+            metric[node + "_bounds"] = [observed / n, (observed + metric["unknown"]) / n] if n else None
 
     # Latency summaries.
     b_lat = summarize_latency(baseline_latencies)
@@ -460,9 +622,7 @@ def evaluate_run(
     aa_c_lat = summarize_latency(aa_canary_latencies)
     e2e_lat = summarize_latency(e2e_latencies)
     diff_of_p99 = (
-        (c_lat["p99"] - b_lat["p99"])
-        if c_lat["p99"] is not None and b_lat["p99"] is not None
-        else None
+        (c_lat["p99"] - b_lat["p99"]) if c_lat["p99"] is not None and b_lat["p99"] is not None else None
     )
     aa_diff_of_p99 = (
         (aa_c_lat["p99"] - aa_b_lat["p99"])
@@ -489,10 +649,10 @@ def evaluate_run(
     # 3. FP or latency budget breach -> FAIL
     # 4. Otherwise -> PASS
     hard_fail_reasons: list[str] = []
-    if new_leak > 0:
+    if new_leak > 0 and (strict or not version_issues):
         hard_fail_reasons.append(f"new_leak_detected:{new_leak}")
 
-    inconclusive_reasons: list[str] = []
+    inconclusive_reasons: list[str] = evidence_errors
     for key in PAIR_INTEGRITY_COUNTS:
         if counts[key] > 0:
             inconclusive_reasons.append(f"{key}:{counts[key]}")
@@ -517,6 +677,10 @@ def evaluate_run(
         )
 
     budget_fail_reasons: list[str] = []
+    if http_mismatches:
+        budget_fail_reasons.append("unexpected_http_status")
+    if required_misses:
+        budget_fail_reasons.append("required_block_missing")
     if client and client["server_errors"]:
         budget_fail_reasons.append(f"client_server_errors:{client['server_errors']}")
     if cfg.max_new_fp is not None and new_fp > cfg.max_new_fp:
@@ -567,7 +731,8 @@ def evaluate_run(
 
     false_positive_clusters = []
     for (scope, rule_ids), trace_ids in sorted(
-        false_positive_traces.items(), key=lambda cluster: (-len(cluster[1]), cluster[0]),
+        false_positive_traces.items(),
+        key=lambda cluster: (-len(cluster[1]), cluster[0]),
     ):
         method, route, baseline_version, canary_version = scope
         protected_traces_by_rule = {
@@ -580,22 +745,32 @@ def evaluate_run(
             review_status = "rule_evidence_missing"
         else:
             review_status = "field_attribution_required"
-        false_positive_clusters.append({
-            "method": method,
-            "route": route,
-            "policy_versions": {"baseline": baseline_version or None, "canary": canary_version or None},
-            "candidate_rule_ids": list(rule_ids),
-            "sample_count": len(trace_ids),
-            "trace_ids": sorted(trace_ids),
-            "protected_expected": protected_expected[method, route],
-            "protected_paired": protected_paired[scope],
-            "protected_blocked_with_rule_match": len(overlapping_traces) if rule_ids else None,
-            "protected_blocked_trace_ids_by_rule": protected_traces_by_rule,
-            "review_status": review_status,
-        })
+        false_positive_clusters.append(
+            {
+                "method": method,
+                "route": route,
+                "policy_versions": {"baseline": baseline_version or None, "canary": canary_version or None},
+                "candidate_rule_ids": list(rule_ids),
+                "sample_count": len(trace_ids),
+                "trace_ids": sorted(trace_ids),
+                "protected_expected": protected_expected[method, route],
+                "protected_paired": protected_paired[scope],
+                "protected_blocked_with_rule_match": len(overlapping_traces) if rule_ids else None,
+                "protected_blocked_trace_ids_by_rule": protected_traces_by_rule,
+                "review_status": review_status,
+            }
+        )
 
     return {
         "run_id": run_id,
+        "schema": manifest.get("schema", 1),
+        "artifact_digest": manifest.get("artifact_digest"),
+        "evaluator": manifest.get("evaluator"),
+        "routes_sha256": manifest.get("routes_sha256"),
+        "build_sha256": manifest.get("build_sha256"),
+        "required_misses": required_misses,
+        "http_mismatches": http_mismatches,
+        "diagnostic": cfg.allow_telemetry_drops or manifest.get("diagnostic", False),
         "corpus_name": corpus_name,
         "corpus_kind": corpus_kind,
         "corpus_sha256": manifest.get("corpus_sha256"),
@@ -617,8 +792,12 @@ def evaluate_run(
         "metrics": metrics,
         "latency": latency,
         "client_outcomes": client_outcomes,
-        "load_profile": None if load_profile is None else {
-            **load_profile, **(client_outcomes or {}), "node_stats_delta": node_stats_delta,
+        "load_profile": None
+        if load_profile is None
+        else {
+            **load_profile,
+            **(client_outcomes or {}),
+            "node_stats_delta": node_stats_delta,
         },
         "newly_blocking_rules": top_rules,
         "false_positive_clusters": false_positive_clusters,
@@ -680,20 +859,22 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {name} | {row['allow->allow']} | {row['allow->block']} | {row['block->allow']} | {row['block->block']} |"
         )
 
-    lines.extend([
-        "",
-        "## Protection & False Positive Metrics (manifest denominators)",
-        "",
-        "| Metric | Value | Detail |",
-        "| --- | ---: | --- |",
-        f"| Benign FPR (baseline → canary) | {_fmt_rate(bm['baseline_fpr'])} → {_fmt_rate(bm['canary_fpr'])} | Δ={_fmt_rate(bm['delta_fpr'])}, new_fp={bm['new_fp']}, resolved_fp={bm['resolved_fp']}, denom={bm['denominator']} (paired={bm['paired_denominator']}) |",
-        f"| Attack detection (baseline → canary) | {_fmt_rate(am['baseline_detection_rate'])} → {_fmt_rate(am['canary_detection_rate'])} | Δ={_fmt_rate(am['delta_detection_rate'])}, new_leak={am['new_leak']}, newly_detected={am['newly_detected']}, denom={am['denominator']} (paired={am['paired_denominator']}) |",
-        "",
-        f"## Latency (μs, quantile=`{lat['quantile_method']}`)",
-        "",
-        "| Series | n | p50 | p95 | p99 |",
-        "| --- | ---: | ---: | ---: | ---: |",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Protection & False Positive Metrics (manifest denominators)",
+            "",
+            "| Metric | Value | Detail |",
+            "| --- | ---: | --- |",
+            f"| Benign FPR (baseline → canary) | {_fmt_rate(bm['baseline_fpr'])} → {_fmt_rate(bm['canary_fpr'])} | Δ={_fmt_rate(bm['delta_fpr'])}, new_fp={bm['new_fp']}, resolved_fp={bm['resolved_fp']}, denom={bm['denominator']} (paired={bm['paired_denominator']}) |",
+            f"| Attack detection (baseline → canary) | {_fmt_rate(am['baseline_detection_rate'])} → {_fmt_rate(am['canary_detection_rate'])} | Δ={_fmt_rate(am['delta_detection_rate'])}, new_leak={am['new_leak']}, newly_detected={am['newly_detected']}, denom={am['denominator']} (paired={am['paired_denominator']}) |",
+            "",
+            f"## Latency (μs, quantile=`{lat['quantile_method']}`)",
+            "",
+            "| Series | n | p50 | p95 | p99 |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for label, key in (
         ("Baseline WAF eval", "baseline_waf_eval_us"),
         ("Canary WAF eval", "canary_waf_eval_us"),
@@ -707,50 +888,58 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {label} | {s['n']} | {_fmt_int(s['p50'])} | {_fmt_int(s['p95'])} | {_fmt_int(s['p99'])} |"
         )
 
-    lines.extend([
-        "",
-        f"- **Marginal tail shift** `p99(canary) - p99(baseline)`: `{_fmt_int(lat['diff_of_p99_us'])} μs` (`allow->allow`: `{_fmt_int(lat['allow_allow_diff_of_p99_us'])} μs`)",
-        f"- **Quantile note**: {lat['note']}",
-    ])
+    lines.extend(
+        [
+            "",
+            f"- **Marginal tail shift** `p99(canary) - p99(baseline)`: `{_fmt_int(lat['diff_of_p99_us'])} μs` (`allow->allow`: `{_fmt_int(lat['allow_allow_diff_of_p99_us'])} μs`)",
+            f"- **Quantile note**: {lat['note']}",
+        ]
+    )
 
     if load := report.get("load_profile"):
         workload = report["workload"]
         statuses = ", ".join(f"{code} × {count}" for code, count in load["http_statuses"].items()) or "none"
         rate = load["attempts_per_second"]
-        lines.extend([
-            "",
-            "## Local Load Profile",
-            "",
-            "| Metric | Value |",
-            "| --- | --- |",
-            f"| Corpus passes / maximum concurrency | {workload['repeat']} / {workload['concurrency']} |",
-            f"| Client attempts / dispatch elapsed (μs) | {load['attempts']} / {load['dispatch_elapsed_us']} |",
-            f"| Client attempts per second | {rate if rate is not None else 'n/a'} |",
-            f"| HTTP responses | {statuses} |",
-            f"| Transport errors | {load['transport_errors']} |",
-            f"| Trace collection elapsed (μs) | {load['trace_collection_elapsed_us']} |",
-        ])
+        lines.extend(
+            [
+                "",
+                "## Local Load Profile",
+                "",
+                "| Metric | Value |",
+                "| --- | --- |",
+                f"| Corpus passes / maximum concurrency | {workload['repeat']} / {workload['concurrency']} |",
+                f"| Client attempts / dispatch elapsed (μs) | {load['attempts']} / {load['dispatch_elapsed_us']} |",
+                f"| Client attempts per second | {rate if rate is not None else 'n/a'} |",
+                f"| HTTP responses | {statuses} |",
+                f"| Transport errors | {load['transport_errors']} |",
+                f"| Trace collection elapsed (μs) | {load['trace_collection_elapsed_us']} |",
+            ]
+        )
     elif client := report.get("client_outcomes"):
         statuses = ", ".join(f"{code} × {count}" for code, count in client["http_statuses"].items()) or "none"
-        lines.extend([
-            "",
-            "## Client HTTP Outcomes",
-            "",
-            "| Metric | Value |",
-            "| --- | --- |",
-            f"| Client attempts | {client['attempts']} |",
-            f"| HTTP responses | {statuses} |",
-            f"| Transport errors | {client['transport_errors']} |",
-        ])
+        lines.extend(
+            [
+                "",
+                "## Client HTTP Outcomes",
+                "",
+                "| Metric | Value |",
+                "| --- | --- |",
+                f"| Client attempts | {client['attempts']} |",
+                f"| HTTP responses | {statuses} |",
+                f"| Transport errors | {client['transport_errors']} |",
+            ]
+        )
 
     if report["newly_blocking_rules"]:
-        lines.extend([
-            "",
-            "## Rules Seen in Newly Blocking Canary Decisions (`allow->block`, redacted)",
-            "",
-            "| Rule ID | Count | Phase | Severity | Tags |",
-            "| ---: | ---: | ---: | ---: | --- |",
-        ])
+        lines.extend(
+            [
+                "",
+                "## Rules Seen in Newly Blocking Canary Decisions (`allow->block`, redacted)",
+                "",
+                "| Rule ID | Count | Phase | Severity | Tags |",
+                "| ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
         for entry in report["newly_blocking_rules"]:
             meta = entry.get("meta") or {}
             tags = ", ".join(meta.get("tags") or []) or "-"
@@ -759,15 +948,17 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
 
     if clusters := report.get("false_positive_clusters"):
-        lines.extend([
-            "",
-            "## New False Positive Clusters",
-            "",
-            "Matched rules guide review. Confirm the exact request field and its protection requirements before proposing a policy change.",
-            "",
-            "| Method | Route | Baseline / Canary Policy | Candidate Rule IDs | Samples | Protected Pairs / Expected | Protected Blocks With Match | Review Status |",
-            "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
-        ])
+        lines.extend(
+            [
+                "",
+                "## New False Positive Clusters",
+                "",
+                "Matched rules guide review. Confirm the exact request field and its protection requirements before proposing a policy change.",
+                "",
+                "| Method | Route | Baseline / Canary Policy | Candidate Rule IDs | Samples | Protected Pairs / Expected | Protected Blocks With Match | Review Status |",
+                "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
+            ]
+        )
         for cluster in clusters:
             versions = cluster["policy_versions"]
             baseline = (versions["baseline"] or "-")[:12]

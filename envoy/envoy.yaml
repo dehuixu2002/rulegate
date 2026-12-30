@@ -34,6 +34,14 @@ static_resources:
   clusters:
     - name: baseline
       type: STRICT_DNS
+      # Retire pooled sockets before the WAF's 5s idle deadline.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 3s
+          explicit_http_config:
+            http_protocol_options: {}
       dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       load_assignment:
@@ -45,6 +53,14 @@ static_resources:
                     socket_address: {address: baseline, port_value: 8080}
     - name: canary
       type: STRICT_DNS
+      # Retire pooled sockets before the WAF's 5s idle deadline.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 3s
+          explicit_http_config:
+            http_protocol_options: {}
       dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       load_assignment:

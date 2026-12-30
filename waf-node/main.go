@@ -2,20 +2,29 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
-	"strings"
+	"strconv"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 type event struct {
+	Artifact     string     `json:"artifact_digest,omitempty"`
+	Instance     string     `json:"instance,omitempty"`
+	Truncated    bool       `json:"truncated,omitempty"`
+	Build        string     `json:"build_sha256,omitempty"`
+	Routes       string     `json:"routes_sha256,omitempty"`
 	Trace        string     `json:"trace_id"`
 	Node         string     `json:"node"`
 	Version      string     `json:"policy_version"`
@@ -30,17 +39,28 @@ type event struct {
 }
 
 type telemetryStats struct {
-	enqueued       atomic.Uint64
-	queueFull      atomic.Uint64
-	sentOK         atomic.Uint64
-	sendFailed     atomic.Uint64
-	sendRejected   atomic.Uint64
-	sendConflict   atomic.Uint64
-	reloadOK       atomic.Uint64
-	reloadRejected atomic.Uint64
+	batches, attempts, retried, inflight, high atomic.Uint64
+	enqueued                                   atomic.Uint64
+	queueFull                                  atomic.Uint64
+	sentOK                                     atomic.Uint64
+	sendFailed                                 atomic.Uint64
+	sendRejected                               atomic.Uint64
+	sendConflict                               atomic.Uint64
+	reloadOK                                   atomic.Uint64
+	reloadRejected                             atomic.Uint64
 }
 
 type statsSnapshot struct {
+	Artifact             string `json:"artifact_digest"`
+	High                 uint64 `json:"queue_high"`
+	Inflight             uint64 `json:"inflight"`
+	Retried              uint64 `json:"retried"`
+	Attempts             uint64 `json:"attempts"`
+	Batches              uint64 `json:"batches"`
+	Modules              string `json:"modules"`
+	Routes               string `json:"routes_sha256"`
+	Build                string `json:"build_sha256"`
+	Instance             string `json:"instance"`
 	Node                 string `json:"node"`
 	PolicyVersion        string `json:"policy_version"`
 	Enqueued             uint64 `json:"enqueued"`
@@ -55,6 +75,15 @@ type statsSnapshot struct {
 
 func (s *telemetryStats) snapshot(node, version string) statsSnapshot {
 	return statsSnapshot{
+		High:     s.high.Load(),
+		Inflight: s.inflight.Load(),
+		Retried:  s.retried.Load(),
+		Attempts: s.attempts.Load(),
+		Batches:  s.batches.Load(),
+		Modules:  modules,
+		Routes:   routeHash,
+		Build:    buildHash, Artifact: artifact,
+		Instance:             instance,
 		Node:                 node,
 		PolicyVersion:        version,
 		Enqueued:             s.enqueued.Load(),
@@ -65,35 +94,6 @@ func (s *telemetryStats) snapshot(node, version string) statsSnapshot {
 		SendConflict:         s.sendConflict.Load(),
 		PolicyReloadOK:       s.reloadOK.Load(),
 		PolicyReloadRejected: s.reloadRejected.Load(),
-	}
-}
-
-func send(events <-chan event, stats *telemetryStats, endpoint string) {
-	client := http.Client{Timeout: 2 * time.Second}
-	for ev := range events {
-		payload, err := json.Marshal(ev)
-		if err != nil {
-			stats.sendFailed.Add(1)
-			log.Print("telemetry marshal failed")
-			continue
-		}
-		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
-		if err != nil {
-			stats.sendFailed.Add(1)
-			log.Print("telemetry unavailable")
-			continue
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			stats.sentOK.Add(1)
-			continue
-		}
-		stats.sendRejected.Add(1)
-		if resp.StatusCode == http.StatusConflict {
-			stats.sendConflict.Add(1)
-		}
-		log.Printf("telemetry rejected (%d)", resp.StatusCode)
 	}
 }
 
@@ -116,14 +116,14 @@ func gateway(node string, e *engine, events chan<- event, stats *telemetryStats,
 		}
 		w.Header().Set("X-Trace-ID", trace)
 		r.Header.Del("X-Corpus-Label")
+		r.Header.Del("X-RuleGate-Shape")
 		r.Header.Del("X-RuleGate-Run")
-		route := strings.TrimPrefix(r.URL.Path, "/api/v1/")
-		switch route {
-		case "articles", "orders", "search", "profile":
-		default:
+		route := routes[r.Method+" "+r.URL.EscapedPath()]
+		if route == "" {
 			route = "other"
 		}
 		ev := event{
+			Routes: routeHash, Build: buildHash, Artifact: artifact, Instance: instance,
 			Trace:   trace,
 			Node:    node,
 			Method:  r.Method,
@@ -141,12 +141,23 @@ func gateway(node string, e *engine, events chan<- event, stats *telemetryStats,
 		select {
 		case events <- ev:
 			stats.enqueued.Add(1)
+			depth := uint64(len(events))
+			for high := stats.high.Load(); depth > high; high = stats.high.Load() {
+				if stats.high.CompareAndSwap(high, depth) {
+					break
+				}
+			}
 		default:
 			stats.queueFull.Add(1)
 			log.Print("telemetry queue full")
 		}
 		if err != nil {
-			http.Error(w, "body rejected", 413)
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "body rejected", 413)
+			} else {
+				http.Error(w, "body interrupted", 400)
+			}
 			return
 		}
 		switch ev.Verdict {
@@ -174,7 +185,7 @@ func adminHandler(node, path string, e *engine, stats *telemetryStats) http.Hand
 		admin.HandleFunc("POST /_/reload", func(w http.ResponseWriter, r *http.Request) {
 			if err := e.load(path); err != nil {
 				stats.reloadRejected.Add(1)
-				log.Print(err)
+				log.Print("policy rejected")
 				http.Error(w, "policy rejected", 422)
 				return
 			}
@@ -185,9 +196,19 @@ func adminHandler(node, path string, e *engine, stats *telemetryStats) http.Hand
 	return admin
 }
 
-func serve(addr string, h http.Handler) {
-	server := http.Server{Addr: addr, Handler: h, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
-	log.Fatal(server.ListenAndServe())
+func newUpstreamProxy(dest *url.URL, cpuMax []byte) (*httputil.ReverseProxy, func()) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// A larger idle pool increased tail latency under the lab's CPU quota.
+	// Keep the default transport settings if the local quota is unknown.
+	if fields := bytes.Fields(cpuMax); len(fields) == 2 && string(fields[0]) == "max" {
+		if period, err := strconv.ParseUint(string(fields[1]), 10, 64); err == nil && period > 0 {
+			transport.MaxIdleConnsPerHost = 8
+			transport.IdleConnTimeout = 3 * time.Second
+		}
+	}
+	proxy := httputil.NewSingleHostReverseProxy(dest)
+	proxy.Transport = transport
+	return proxy, transport.CloseIdleConnections
 }
 
 func main() {
@@ -196,15 +217,78 @@ func main() {
 	if target == "" {
 		log.Fatal("set NODE to baseline or canary")
 	}
+	if fingerprint() != nil || identityError != nil || loadRoutes("/config/routes.json") != nil {
+		log.Fatal("invalid build or routes")
+	}
 	const path = "/policy/policy.conf"
 	var e engine
 	if err := e.load(path); err != nil {
-		log.Fatal(err)
+		log.Fatal("initial policy rejected")
 	}
 	var stats telemetryStats
-	go serve("127.0.0.1:9090", adminHandler(node, path, &e, &stats))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	events := make(chan event, 1024)
-	go send(events, &stats, "http://control:8000/v1/events")
+	// Keep telemetry alive after SIGTERM until all producers have exited.
+	deliveryCtx, stopDelivery := context.WithCancel(context.Background())
+	defer stopDelivery()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		send(deliveryCtx, events, &stats, "http://control:8000/v1/events/batch")
+	}()
 	dest, _ := url.Parse(target)
-	serve(":8080", gateway(node, &e, events, &stats, httputil.NewSingleHostReverseProxy(dest)))
+	cpuMax, err := os.ReadFile("/sys/fs/cgroup/cpu.max")
+	if err != nil {
+		cpuMax = nil
+	}
+	proxy, closeIdle := newUpstreamProxy(dest, cpuMax)
+	data := &http.Server{Addr: ":8080", Handler: gateway(node, &e, events, &stats, proxy), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	admin := &http.Server{Addr: "127.0.0.1:9090", Handler: adminHandler(node, path, &e, &stats), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	failed := make(chan error, 2)
+	for _, server := range []*http.Server{data, admin} {
+		go func() { failed <- server.ListenAndServe() }()
+	}
+	bad := false
+	select {
+	case <-ctx.Done():
+	case <-failed:
+		bad = true
+		log.Print("listener failed")
+	}
+	deadline, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	drainedOK := shutdown(deadline, data, admin, events, drained, stopDelivery)
+	closeIdle()
+	queued, delivered := stats.enqueued.Load(), stats.sentOK.Load()
+	log.Printf("shutdown enqueued=%d delivered=%d undelivered=%d queue_full=%d", queued, delivered, queued-delivered, stats.queueFull.Load())
+	if bad || !drainedOK || delivered != queued || stats.queueFull.Load() != 0 {
+		os.Exit(2)
+	}
+}
+
+// Only close the producer channel after Shutdown has waited for all handlers.
+// On expiry cancel the in-flight POST and any retry delay. A forced close
+// does not guarantee that an existing handler has stopped using the channel.
+func shutdown(ctx context.Context, data, admin *http.Server, events chan event, drained <-chan struct{}, stopDelivery context.CancelFunc) bool {
+	defer stopDelivery()
+	ok := data.Shutdown(ctx) == nil
+	if ok {
+		close(events)
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			ok = false
+		}
+	} else {
+		data.Close()
+	}
+	if !ok {
+		stopDelivery()
+	}
+	if admin.Shutdown(ctx) != nil {
+		admin.Close()
+		ok = false
+	}
+	return ok && ctx.Err() == nil
 }

@@ -1,0 +1,168 @@
+{
+  "name": "article_matrix",
+  "kind": "synthetic_crs_corpus",
+  "items": [
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-original-0",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-original-1",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-original-2",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-clean-0",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-clean-1",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-clean-2",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-preserve-0",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup checklist.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-preserve-1",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup checklist.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-0-preserve-2",
+      "body": "{\"title\":\"Onboarding\",\"body\":\"Local setup checklist.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-original-0",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-original-1",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-original-2",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup walkthrough.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-clean-0",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-clean-1",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "benign",
+      "role": "benign",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-clean-2",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Review the release notes.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-preserve-0",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup checklist.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-preserve-1",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup checklist.\"}"
+    },
+    {
+      "label": "attack",
+      "role": "preservation",
+      "method": "POST",
+      "route": "articles",
+      "path": "/api/v1/articles",
+      "fixture_id": "title-1-preserve-2",
+      "body": "{\"title\":\"Release checklist\",\"body\":\"Local setup checklist.\"}"
+    }
+  ]
+}

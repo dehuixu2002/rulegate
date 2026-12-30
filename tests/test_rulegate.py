@@ -68,14 +68,14 @@ class Correlation(unittest.TestCase):
 
     def test_redacted_metadata_and_run_id(self):
         meta = [dict(id=920230, phase=2, severity=4, tags=["paranoia-level/2", "attack-protocol", "OWASP_CRS"])]
-        resp = self.push(run_id="run-01", inbound_anomaly_score=6, rule_meta=meta)
+        resp = self.push(run_id="run-01", inbound_anomaly_score=6, rule_ids=[920230], rule_meta=meta)
         self.assertEqual(resp.status_code, 200)
         # Identical retry remains idempotent without recording a conflict.
-        retry = self.push(run_id="run-01", inbound_anomaly_score=6, rule_meta=meta)
+        retry = self.push(run_id="run-01", inbound_anomaly_score=6, rule_ids=[920230], rule_meta=meta)
         self.assertFalse(retry.json()["inserted"])
         self.assertEqual(self.read().json()["conflicts"], {})
         # Different run_id on same (trace, node) triggers 409 and records conflict.
-        reuse = self.push(run_id="run-02", inbound_anomaly_score=6, rule_meta=meta)
+        reuse = self.push(run_id="run-02", inbound_anomaly_score=6, rule_ids=[920230], rule_meta=meta)
         self.assertEqual(reuse.status_code, 409)
         self.assertEqual(self.read().json()["conflicts"], {"baseline": 1})
 
@@ -109,6 +109,30 @@ class Isolation(unittest.TestCase):
             for port in spec.get("ports", []):
                 self.assertIn(name, ("edge", "control"))
                 self.assertTrue(port.startswith("127.0.0.1:"))
+
+    def test_idle_delivery_needs_both_original_nodes(self):
+        from scripts.idle_check import delivered
+
+        row = dict(enqueued=200, sent_ok=200, queue_full=0, send_failed=0,
+                   send_rejected=0, send_conflict=0, inflight=0)
+        nodes = {name: dict(row, instance=name) for name in ("baseline", "canary")}
+        self.assertTrue(delivered(nodes, nodes, 200))
+        self.assertFalse(delivered(nodes, {"baseline": nodes["baseline"]}, 200))
+        for change in (dict(enqueued=199, sent_ok=199), dict(instance="restart"),
+                       dict(inflight=1), dict(queue_full=1), dict(send_conflict=1)):
+            with self.subTest(change=change):
+                later = dict(nodes, canary=dict(nodes["canary"], **change))
+                self.assertFalse(delivered(nodes, later, 200))
+
+    def test_upstream_idle_deadline_precedes_gateway(self):
+        resources = yaml.safe_load((ROOT / "envoy/envoy.yaml").read_text())["static_resources"]
+        clusters = {c["name"]: c for c in resources["clusters"]}
+        key = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+        for name in ("baseline", "canary"):
+            with self.subTest(name=name):
+                options = clusters[name]["typed_extension_protocol_options"][key]
+                self.assertEqual(options["common_http_protocol_options"]["idle_timeout"], "3s")
+                self.assertEqual(options["explicit_http_config"], {"http_protocol_options": {}})
 
     def test_mirror(self):
         resources = yaml.safe_load((ROOT / "envoy/envoy.yaml").read_text())["static_resources"]

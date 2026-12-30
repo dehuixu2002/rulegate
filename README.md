@@ -29,11 +29,116 @@ make setup
 make acceptance
 ```
 
-The suite runs the Python tests, builds the WAF with Go vet and tests, and starts an isolated Compose project with random loopback ports. It checks seven replays across the boundary corpus, a deliberately stricter test policy, rollback, the full synthetic corpus, an article field control, and two load profiles. It removes the disposable stack and its data volume on exit. Look under `reports/rulegate-accept-*/` for `summary.json`, the comparison, review scope, and individual gate reports.
+The suite runs the Python tests, builds the WAF with Go vet and tests, and starts an isolated Compose project with random loopback ports. It checks fourteen replays covering the historical 487 pairs, an 18-request title/body matrix and three passes over 12 lab fixtures plus four held-out controls per pass. The 553 pairs include repeated requests. It removes the disposable stack and its data volume on exit. Look under `reports/rulegate-accept-*/` for `summary.json`, the comparison, review scope, and individual gate reports.
 
 The current acceptance contract expects the deliberately stricter policy to fail and the original verdicts to return after rollback. It also expects the known `benign-33` false positive. A successful exercise produces `acceptance: PASS` alongside `release_gate: FAIL`. Use `make gate` on a running lab for the release decision. Changes to the known regression require reviewing the fixture expectations.
 
 The article corpus pairs a harmless rule-preservation fixture with a clean control differing only in the JSON `body` value. The protected label marks an expected synthetic detection. The check requires a canary block with rule 932236 and a clean control that passes. `REVIEWABLE` means that the local evidence can be assessed by a person. The lab keeps the original policy in effect and the production protection impact remains unknown.
+
+## Reproduce the lab and check the evidence
+
+Use a fresh acceptance project for each trial. The supervisor uses random loopback ports and a temporary policy mount. These commands operate on the local lab.
+
+```sh
+make verify-patch
+# Set lab to the directory printed by verify-patch.
+lab=reports/rulegate-accept-REPLACE_ME
+run="$lab/$(basename "$lab")"
+python3 scripts/offline_check.py "$lab"
+python3 scripts/gate_cli.py propose --report "$run-demo-reference/report.json"
+python3 scripts/gate_cli.py evaluate --manifest "$run-synthetic/manifest.json" --observations "$run-synthetic/observations.json"
+# Exit 1 is expected for the current synthetic corpus.
+python3 scripts/acceptance.py --release
+```
+
+The release command returns the gate exit code. Make wraps command failures with its own exit status. CI checks the specific expected failure separately from the boundary gate. The PR comparison measures policy differences on one checkout runtime. It does not establish compatibility across application builds. The route hash covers the shared file and the dependency hash identifies the two embedded Coraza modules. Neither authenticates the executable.
+
+Only the lab-owned marker 100031 has a registered candidate. The generator compares no change with a fixed single-field template. Wider scopes are excluded. The trusted shape header is computed inside inspection for an exact JSON request with a single top-level string body. The demo tests the real Coraza rules, including independent marker 100032. Read `plan.json`, `candidate.diff`, `matrix.json`, `demo-comparison.json` and `rollback.json` together. Minimality is limited to this template set. A preservation fixture is a synthetic assertion and contributes to the legacy attack denominator. The title/body matrix supports a field hypothesis for 932236. Automatic changes to CRS remain on hold.
+
+Run directories are exclusive. A completed schema 2 report can be reconstructed from its manifest and observations. Keep those files and `complete.json` together. Digests detect accidental drift. A writer with access to all files can replace the digest too. Offline evaluation only covers the captured revision. Live reads check revision continuity and the CLI checks node instances and delivery counters. Use one replay at a time per project because the counters are shared. Budget overrides and runs without Docker stats are diagnostic. Use a new output directory for each evaluation.
+
+### Storage and recovery
+
+Before upgrading an existing lab, stop writers and back up the entire SQLite volume including WAL files. The collector migrates to schema 3 at startup, adds run indexing, and normalizes valid legacy events for idempotent retries. Legacy events without run identity remain accessible by trace. Restore the backup into a separate volume before reverting to the earlier collector. No automatic schema downgrade is provided.
+
+`make crash-drill` kills the disposable worker with the demo candidate active. The parent tears down the project and records a resource check in `cleanup.json`. If the parent dies after startup, inspect `owner.json` and `state.json`, ensure the worker has exited, and use `python3 scripts/acceptance.py --recover rulegate-accept-REPLACE_ME`. Recovery checks the lock, container IDs and live mount. If ownership cannot be established, inspect the project manually. This procedure discards an isolated lab. It does not recover a persistent deployed policy.
+
+### Evidence lifecycle
+
+```mermaid
+sequenceDiagram
+    participant L as Lab supervisor
+    participant C as CLI
+    participant E as Envoy
+    participant W as Baseline and canary
+    participant D as Collector and WAL
+    participant F as Local snapshot
+    L->>C: Start worker with owner record and mount
+    C->>W: Capture instances, executable, policy and counters
+    C->>D: Acquire exclusive lease and check unique traces
+    C->>E: Dispatch fixture once, time to completed response
+    E->>W: Primary and asynchronous mirror
+    W-->>E: Only baseline reaches app, canary reaches sink
+    E-->>C: Primary response ends client timer
+    loop Bounded retries of unconfirmed batches
+        W->>D: Redacted events keyed by trace and node
+        D-->>W: Per-item receipts after commit
+    end
+    C->>W: Wait for delivery and compare stable counters
+    C->>D: Page at one revision, then seal exact trace set
+    D-->>C: Committed revision or conflict
+    C->>F: Write evidence and publish complete.json last
+    F-->>L: Recompute report, review and preview
+    L->>D: Recheck sealed revision before lab-only reload
+    L->>W: Trial, replay and restore
+    L->>L: Verify ownership, tear down and recheck absence
+```
+
+The current strict contract uses schema 2 with evaluator `gate-v2`, full Docker counters, node instances, executable SHA-256, the dependency digest in `build_sha256`, and a route digest. The older schema 2 module-only snapshots are historical diagnostics. Legacy unsealed reports can inform manual review. Strict CLI comparison and automatic proposal require a complete current snapshot. Each repeated rule match carries its own metadata in engine order. The collector permits historical events with absent metadata for trace lookup. Versioned evidence with a missing identity cannot authorize a proposal.
+
+A run acquires a local exclusive lease for at most 305 seconds. An abandoned lease may delay the next replay. The seal checks the supplied delivery watermark, complete event pairs and absence of conflicts in one write transaction. An identical resend leaves the revision intact. A conflicting or additional event advances the revision and revokes live use. A snapshot is historical from the sealing instant, including if a change arrives while local files are being written. Confirmation and hot reload are separate operations. Independent administrators must serialize policy changes. Completion digests provide consistency checks. The worker flushes files before atomic replacement, but recovery from power loss also depends on filesystem directory persistence.
+
+Use `make recovery-drill` for a live worker exclusion check and a second process-group crash with partial teardown. Run `make recovery-windows` to include the gap before container IDs are saved, a staged replacement before reload, and a second interruption after Compose teardown but before staged files are removed. The last policy checkpoint and the lifecycle of the disposable resources are recorded separately. Discarding an owned project is safe only after checking ownership and mount records. Keep the host reports directory under trusted local control. The control service has no Docker socket.
+
+### Profiling and packaging
+
+Use an extracted, trusted B package for comparisons. No Git lookup occurs in the benchmark. Run one experiment at a time on Docker with cgroup v2.
+
+```sh
+make benchmark BASELINE_DIR=/path/to/extracted-v1
+.venv/bin/python scripts/benchmark.py --baseline-dir /path/to/extracted-v1 --mode probe
+.venv/bin/python scripts/benchmark.py --baseline-dir /path/to/extracted-v1 --mode soak
+.venv/bin/python scripts/benchmark.py --summarize reports/benchmark-REPLACE_ME
+make storage-lab BASELINE_DIR=/path/to/extracted-v1
+```
+
+Formal comparisons reverse B/C order across two blocks. Each block starts a fresh stack for each version and resource setting, alternating one and eight workers, with one warm-up and five measured runs per cell. Each run sends 200 requests from eight repeated fixtures. Reports include raw rows, a median and IQR summary, signed percentage changes and a p99 SVG. Each round's nearest-rank p99 is observation 198. The median across rounds differs from a pooled quantile. Two independent blocks give limited evidence about variability. A single probe block adds identical SQLite trace callbacks. A soak uses a fresh volume for each version with one warm-up and 50 measured runs. The separate storage lab uses synthetic process-local temporary databases to compare read, write, mixed and rolling three-run retention. It has no production database input or maintenance command.
+
+The CLI wall timer surrounds the child process. Add drain and read times per round before computing the median time from dispatch completion to the last page. Keep sealing and report publication separate. The earlier 400 HTTP requests were a lower bound for a pre-batch implementation. Current prechecks and first reads use four requests for 200 ready traces. Reservation and sealing each use another request. Node queue maxima are lifetime measurements. Memory file pages, process RSS and cgroup totals overlap. Client timing tuples in `timings.json` contain queue, connection, response-header wait including send, and body read microseconds. The worker-local HTTP connection is closed at the end of dispatch. Uncertain application requests are never retried. Use `--fresh-connections` for the urllib control.
+
+`make package` publishes a deterministic `reports/rulegate-v2-<sha256>.zip` using `config/package-v1.txt`, the reviewed file list. Listed uncommitted changes are included. HEAD archives omit them. Local reports, credentials, databases, development caches and virtual environments are excluded. Run `make setup test acceptance` in the extracted directory. Local experiments may reuse source-matched, digest-checked Docker images via a trusted host registry file in `RULEGATE_LOCAL_IMAGES`. Default runs build from source.
+
+### Delivery during shutdown
+
+A node stops accepting new requests, waits for handlers, then closes the event queue and flushes the tail batch. The sender has its own cancellation context so the first shutdown signal does not discard queued work. The shared 12-second grace period bounds drainage within Compose’s 16-second stop timeout. Timeout, queue overflow or unconfirmed events cause an unsuccessful exit. There is no durable local retry spool.
+
+The sender validates every receipt before accounting for any of them. Duplicate keys, unknown fields, reordered slots or conflicting identities invalidate the entire response. Only telemetry can be retried, with the same event IDs and at most three attempts. A valid per-item 409 is a terminal rejection. A retry after a lost response can repeat a conflict observation, so conflict counts are observations rather than unique requests.
+
+### Check idle connection reuse
+
+Each WAF uses a separate HTTP transport for its app or sink. At startup it reads the local cgroup v2 `cpu.max`. An explicit `max` and a positive period enable up to eight idle connections per host for three seconds. The larger idle pool increased tail latency in quota-limited experiments, so a finite quota or an unreadable or invalid setting keeps Go's default pool settings. Parent quotas may still apply. Restart the WAF after changing its quota. Active requests can exceed eight. Both modes close idle sockets during shutdown. The telemetry sender keeps its own connection and retry policy. Run `go test -run 'TestUpstream|TestProxyCopy' -count=20 ./...` in `waf-node` to exercise pool selection, synchronized POST waves, response copying and a dropped response after the upstream has read the request.
+
+The benchmark records the change in Linux TCP `ActiveOpens` in each WAF network namespace. These counts include telemetry, stats and health probes. Use the loopback test to count only connections accepted by the upstream. No request addresses or bodies are needed for either measurement.
+
+Keep the full run directory when using `--summarize`. The driver checks every sealed replay, including warm-ups, against the rows before writing comparisons. It verifies the boundary corpus, workload, budget, HTTP outcomes, binary consistency within each version, delivery counts, client and WAF percentiles, and stage timings from the reports. CLI wall time and OS counters are independent host measurements. Preserve the raw files under trusted local control.
+
+Run `make idle-drill` to send 11 bursts of 24 clean profile reads to a disposable stack. Each burst starts about five seconds after the previous responses finish. Envoy retires idle upstream HTTP/1 connections after three seconds, before the WAF's five-second read timeout also closes idle sockets. A longer gap can therefore require a new upstream connection. Keep both clusters aligned when changing these deadlines.
+
+Check the printed directory for `bursts.jsonl` and `idle.json` under the project subdirectory. The drill compares client responses with both nodes' enqueue and delivery counters. It exits 2 on a mismatch without retrying application requests. This is a transport diagnostic. Use `make acceptance` for per-trace policy verification.
+
+### Compare CPU quota periods
+
+`make quota-drill` runs the same build at eight workers with both WAFs limited to one CPU and 384 MiB each. Here B and C identify 100 ms and 20 ms quota periods respectively. The driver verifies both effective cgroup v2 CPU limits. It reverses order across two blocks, with one warm-up and five measured rounds of 200 requests per setting per block. A shorter period replenishes the CPU budget sooner and may increase scheduling overhead. Check throughput and collection time alongside client p99 before selecting a period. This experiment leaves the standard benchmark and normal Compose defaults unchanged.
 
 ## Try the collector offline
 
@@ -81,7 +186,7 @@ python3 scripts/gate_cli.py evaluate --manifest reports/<run_id>/manifest.json \
   --control http://127.0.0.1:18080
 ```
 
-Each run generates a fresh `run_id` and fresh `trace_id` per manifest item, keeps ground-truth labels strictly inside the local `manifest.json` (Envoy and the WAF nodes strip `X-Corpus-Label`, and the WAF nodes strip `X-RuleGate-Run`), and writes `manifest.json`, `report.json`, and `report.md` under `reports/<run_id>/`.
+Each run generates a fresh `run_id` and fresh `trace_id` per manifest item, keeps ground-truth labels strictly inside the local `manifest.json` (Envoy and the WAF nodes strip `X-Corpus-Label`, and the WAF nodes strip `X-RuleGate-Run`), and writes `manifest.json`, `observations.json`, `report.json`, `report.md` and a completion digest file under `reports/<run_id>/`.
 
 Exit codes and precedence:
 - `FAIL` (`1`): confirmed `block->allow` regression on any labeled `attack` sample (`new_leak_detected`), or (when data is complete) a breached FP or latency budget or a client HTTP 5xx response.
@@ -132,7 +237,7 @@ The command prints JSON with `PASS` (`0`), `FAIL` (`1`), or `INCONCLUSIVE` (`2`)
 
 ### PR canary policy check
 
-The PR workflow starts the lab with a read-only bind mount to a staged canary policy directory. The check uses the PR checkout's runtime and the same baseline policy bytes as the base commit. It replays the base and PR canary policies on the base commit's boundary corpus, then verifies a rollback when the canary policy bytes changed. For the first PR from a base without a boundary corpus, the check records that it used the checkout's boundary corpus. A baseline policy change requires separate review and returns `INCONCLUSIVE`.
+The PR workflow starts the lab with a read-only bind mount to a staged canary policy directory. The check uses the PR checkout's runtime and the same baseline policy bytes as the base commit. It replays the base and PR canary policies on the base commit's boundary and full synthetic corpora and any changed checkout versions, then verifies a rollback when the canary policy bytes changed. For the first PR from a base without a boundary corpus, the check records that it used the checkout's boundary corpus. A baseline policy change requires separate review and returns `INCONCLUSIVE`.
 
 For a local run, start a disposable Compose lab with `RULEGATE_CANARY_POLICY_DIR` set to a separate directory containing the candidate `policy.conf`. The script verifies that the running canary mounts that directory read-only and discovers the lab's loopback ports from Compose. It restores the staged candidate when it finishes. Reports and the base commit reference are saved under `reports/pr-policy/`.
 
@@ -144,7 +249,7 @@ python3 scripts/pr_policy_check.py --base <local-base-commit> --policy-dir "$RUL
 
 With a local lab stack running, use `make gate-load` to send 200 requests per profile over the same eight boundary fixtures, first serially and then with up to eight requests in flight. Each request has a new trace ID. Use `gate_cli.py run --repeat N --concurrency N --docker-stats` to set the number of passes and maximum concurrency. Repeated and concurrent replay use loopback IP endpoints and report redirects as HTTP responses.
 
-Reports show HTTP status counts, transport errors, client attempt rate, and trace collection time. Attempt rate divides the number of attempts by elapsed dispatch time. Client latency covers completed HTTP responses from dispatch through reading the response, and uses the same nearest-rank percentiles as WAF timing. Trace collection begins after dispatch and has a separate deadline. Docker stats provide per-node counter deltas for checking queue fullness and telemetry delivery. A counter decrease, deadline miss, or client transport error makes the measurements inconclusive. An observed HTTP 5xx fails the profile when the other evidence is complete.
+Reports show HTTP status counts, transport errors, client attempt rate, and trace collection time. Attempt rate divides the number of attempts by elapsed dispatch time. Client latency covers completed HTTP responses from dispatch through reading the response, and uses the same nearest-rank percentiles as WAF timing. The replay timeout is a total budget covering setup, dispatch, delivery, collection, evaluation and publication. On POSIX the command also interrupts slow streaming responses and handles SIGTERM. A cancelled or expired run that has reserved a directory records its last phase in `incomplete.json` and exits 2. An uncatchable SIGKILL can leave only an unfinished directory. Treat the absence of `complete.json` as incomplete evidence. Docker stats provide per-node counter deltas for checking queue fullness and telemetry delivery. A counter decrease, deadline miss, or client transport error makes the measurements inconclusive. An observed HTTP 5xx fails the profile when the other evidence is complete.
 
 Record the machine, Docker resources, policy digests, corpus, and sample count alongside measurements. The profiles describe this closed-loop synthetic replay on its test host.
 

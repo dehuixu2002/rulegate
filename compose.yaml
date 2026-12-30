@@ -1,6 +1,8 @@
 name: rulegate
 x-node: &node
   build: ./waf-node
+  stop_grace_period: 16s
+  cap_drop: [ALL]
   depends_on:
     control: {condition: service_healthy}
   read_only: true
@@ -12,6 +14,10 @@ x-node: &node
     retries: 30
 x-python: &python
   build: ./control-plane
+  read_only: true
+  cap_drop: [ALL]
+  tmpfs: [/tmp]
+  volumes: ["./config:/config:ro"]
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz',timeout=2)"]
     interval: 3s
@@ -19,6 +25,8 @@ x-python: &python
     retries: 20
 services:
   edge:
+    read_only: true
+    tmpfs: [/tmp]
     image: envoyproxy/envoy:v1.38.1
     volumes: ["./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro"]
     ports: ["127.0.0.1:${RULEGATE_EDGE_PORT:-10000}:10000"]
@@ -31,12 +39,12 @@ services:
   baseline:
     <<: *node
     environment: {NODE: baseline}
-    volumes: ["./policies/baseline:/policy:ro"]
+    volumes: ["./policies/baseline:/policy:ro", "./config:/config:ro"]
     networks: [edge, primary, telemetry]
   canary:
     <<: *node
     environment: {NODE: canary}
-    volumes: ["${RULEGATE_CANARY_POLICY_DIR:-./policies/canary}:/policy:ro"]
+    volumes: ["${RULEGATE_CANARY_POLICY_DIR:-./policies/canary}:/policy:ro", "./config:/config:ro"]
     networks: [edge, shadow, telemetry]
   app:
     <<: *python
@@ -49,7 +57,7 @@ services:
   control:
     <<: *python
     environment: {DB_PATH: /data/traces.sqlite}
-    volumes: ["events:/data"]
+    volumes: ["events:/data", "./config:/config:ro"]
     ports: ["127.0.0.1:${RULEGATE_CONTROL_PORT:-18080}:8000"]
     networks: [telemetry]
 networks:

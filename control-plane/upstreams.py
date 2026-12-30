@@ -1,3 +1,4 @@
+from contracts import ROUTES
 import hashlib
 import threading
 
@@ -29,10 +30,6 @@ def stats():
         return dict(_stats)
 
 
-@app.post("/api/v1/articles")
-@app.post("/api/v1/orders")
-@app.get("/api/v1/search")
-@app.get("/api/v1/profile")
 async def business(request: Request):
     body = await request.body()
     digest = hashlib.sha256(body).hexdigest()
@@ -47,6 +44,10 @@ async def business(request: Request):
         if has_run:
             _stats["run_header_seen_total"] += 1
     return {"served_by": "primary"}
+
+
+for route in ROUTES.values():
+    app.add_api_route(route["path"], business, methods=[route["method"]], status_code=route["status"])
 
 
 @sink.api_route("/api/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

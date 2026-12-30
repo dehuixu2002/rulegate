@@ -25,3 +25,35 @@ gate-load:
 	python3 scripts/gate_cli.py run --corpus corpora/boundary.json --docker-stats --repeat 25 --concurrency 8
 down:
 	docker compose down
+
+.PHONY: verify-patch crash-drill benchmark package release
+verify-patch:
+	$(PYTHON) scripts/gate_cli.py verify-patch
+crash-drill:
+	$(PYTHON) scripts/acceptance.py --crash-drill
+benchmark:
+	test -n "$(BASELINE_DIR)"
+	$(PYTHON) scripts/benchmark.py --baseline-dir "$(BASELINE_DIR)"
+package:
+	$(PYTHON) scripts/package.py
+release:
+	$(PYTHON) scripts/acceptance.py --release
+
+.PHONY: recovery-drill storage-lab idle-drill quota-drill
+quota-drill:
+	$(PYTHON) scripts/benchmark.py --mode quota
+
+idle-drill:
+	$(PYTHON) scripts/benchmark.py --mode idle
+
+recovery-drill:
+	$(PYTHON) scripts/recovery_drill.py
+	$(PYTHON) scripts/recovery_drill.py --together --partial
+storage-lab:
+	test -n "$(BASELINE_DIR)"
+	$(PYTHON) scripts/storage_lab.py --baseline-dir "$(BASELINE_DIR)" --output "reports/storage-$$(date +%s)"
+
+.PHONY: recovery-windows
+recovery-windows: recovery-drill
+	$(PYTHON) scripts/recovery_drill.py --phase startup
+	$(PYTHON) scripts/recovery_drill.py --phase staged --together --interrupt-recovery

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "routes": [
+    {"id":"articles","method":"POST","path":"/api/v1/articles","media":["application/json","application/x-www-form-urlencoded"],"fields":["body"],"status":200},
+    {"id":"orders","method":"POST","path":"/api/v1/orders","media":["application/json","application/x-www-form-urlencoded"],"fields":["memo"],"status":200},
+    {"id":"search","method":"GET","path":"/api/v1/search","media":[],"fields":[],"status":200},
+    {"id":"profile","method":"GET","path":"/api/v1/profile","media":[],"fields":[],"status":200}
+  ]
+}

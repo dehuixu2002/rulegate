@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,9 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -40,18 +43,16 @@ func writePolicyAtomic(t *testing.T, path, content string) {
 
 func TestTelemetryDelivery(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var ev event
-		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		var batch []event
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
 			t.Error(err)
 		}
-		switch ev.Trace {
-		case "ok":
-			w.WriteHeader(http.StatusOK)
-		case "conflict":
-			w.WriteHeader(http.StatusConflict)
-		default:
-			w.WriteHeader(http.StatusUnprocessableEntity)
+		receipts := []receipt{}
+		for i, ev := range batch {
+			code := map[string]int{"ok": 200, "conflict": 409, "invalid": 422}[ev.Trace]
+			receipts = append(receipts, receipt{Index: &i, Trace: ev.Trace, Node: ev.Node, Status: code})
 		}
+		json.NewEncoder(w).Encode(receipts)
 	}))
 	defer server.Close()
 	var stats telemetryStats
@@ -61,7 +62,7 @@ func TestTelemetryDelivery(t *testing.T) {
 			events <- event{Trace: trace}
 		}
 		close(events)
-		send(events, &stats, server.URL)
+		send(context.Background(), events, &stats, server.URL)
 	}
 	deliver("ok", "conflict", "invalid")
 	server.Close()
@@ -272,5 +273,78 @@ func TestConcurrentReloadAndStats(t *testing.T) {
 	}
 	if snap.PolicyReloadOK != 1 || snap.PolicyReloadRejected != 1 || snap.QueueFull == 0 {
 		t.Fatalf("unexpected stats snapshot: %+v", snap)
+	}
+}
+
+func TestDemoShape(t *testing.T) {
+	r := httptest.NewRequest("POST", "/api/v1/articles", nil)
+	r.Header.Set("Content-Type", "application/json")
+	shape := func(body string) string { return demoShape(r, []byte(body)) }
+	const good = `{"body":"ok"}`
+	if shape(good) != "article-body" {
+		t.Fatal("valid shape rejected")
+	}
+	for _, s := range []string{`{"body":1}`, `{"body":{}}`, `{"body":"ok","body":"ok"}`, good + "{}", `{"body":"ok","title":""}`, `{"body":"ok"`} {
+		if shape(s) != "other" {
+			t.Fatal("ambiguous shape accepted")
+		}
+	}
+	r.URL.RawQuery = "q=x"
+	if shape(good) != "other" {
+		t.Fatal("query accepted")
+	}
+	r.URL.RawQuery = ""
+	r.Header.Add("Content-Type", "application/json")
+	if shape(good) != "other" {
+		t.Fatal("duplicate type accepted")
+	}
+}
+
+func TestRouteKeysAndDependencyIdentity(t *testing.T) {
+	for _, raw := range []string{`{"routes":[],"routes":[]}`, `{"Version":1}`, `{"routes":[{"id":"a","id":"b"}]}`} {
+		if routeKeys(json.NewDecoder(strings.NewReader(raw)), 0) == nil {
+			t.Fatal("invalid key accepted")
+		}
+	}
+	info := &debug.BuildInfo{Deps: []*debug.Module{
+		{Path: "github.com/corazawaf/coraza/v3", Version: "v3.0.0", Sum: "h1:test"},
+		{Path: "github.com/corazawaf/coraza-coreruleset/v4", Version: "v4.0.0", Sum: "h1:test"},
+	}}
+	old, err := moduleIdentity(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Deps[0].Version = "v3.0.1"
+	next, err := moduleIdentity(info)
+	if err != nil || old == next {
+		t.Fatal("dependency drift was missed")
+	}
+	info.Deps[0].Replace = &debug.Module{Path: "local"}
+	if _, err := moduleIdentity(info); err == nil {
+		t.Fatal("unverified replacement")
+	}
+}
+
+func TestMalformedReceiptRetriesSameBatch(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch []event
+		if json.NewDecoder(r.Body).Decode(&batch) != nil || len(batch) != 1 || batch[0].Trace != "opaque" {
+			t.Error("batch changed")
+		}
+		switch attempts.Add(1) {
+		case 1:
+			w.WriteHeader(503)
+		case 2:
+			io.WriteString(w, `[{"index":0,"node":"canary","trace_id":"wrong","status":200}]`)
+		default:
+			io.WriteString(w, `[{"index":0,"node":"canary","trace_id":"opaque","status":200,"inserted":false}]`)
+		}
+	}))
+	defer server.Close()
+	stats := &telemetryStats{}
+	deliver(context.Background(), server.Client(), server.URL, []event{{Trace: "opaque", Node: "canary"}}, stats)
+	if attempts.Load() != 3 || stats.retried.Load() != 1 || stats.sentOK.Load() != 1 || stats.sendFailed.Load() != 0 {
+		t.Fatal("retry accounting")
 	}
 }

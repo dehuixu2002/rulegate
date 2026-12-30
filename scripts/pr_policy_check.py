@@ -1,7 +1,9 @@
 """Revalidate a PR's staged canary policy in a disposable Compose lab."""
+
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import re
 import subprocess
@@ -10,7 +12,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from gate_cli import ROOT, _is_loopback_url
+from gate_cli import ROOT, _is_loopback_url, verified_file
 from revalidation import compare_runs
 
 BASELINE = "policies/baseline/policy.conf"
@@ -35,8 +37,11 @@ def _mounted_policy_dir(stage: Path) -> Path:
     if not container or "\n" in container:
         raise ValueError("provide a lab with one running canary")
     mounts = json.loads(_capture("docker", "inspect", "--format", "{{json .Mounts}}", container))
-    sources = [Path(m["Source"]).resolve() for m in mounts
-               if m["Destination"] == "/policy" and m["Type"] == "bind" and not m["RW"]]
+    sources = [
+        Path(m["Source"]).resolve()
+        for m in mounts
+        if m["Destination"] == "/policy" and m["Type"] == "bind" and not m["RW"]
+    ]
     if sources != [stage]:
         raise ValueError("the running canary must mount the staged directory read-only")
     return policy
@@ -50,16 +55,31 @@ def _lab_url(service: str, container_port: str) -> str:
     return url
 
 
-def _load_policy(policy: Path, content: bytes) -> str:
+def _stage_policy(policy: Path, content: bytes) -> None:
     with tempfile.TemporaryDirectory(dir=policy.parent) as temp:
         replacement = Path(temp) / policy.name
         replacement.write_bytes(content)
         replacement.chmod(0o644)
         replacement.replace(policy)
-    version = _capture(
-        "docker", "compose", "exec", "-T", "canary", "wget", "-qO-", "--post-data=",
-        "http://127.0.0.1:9090/_/reload",
-    ).decode().strip()
+
+
+def _load_policy(policy: Path, content: bytes) -> str:
+    _stage_policy(policy, content)
+    version = (
+        _capture(
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "canary",
+            "wget",
+            "-qO-",
+            "--post-data=",
+            "http://127.0.0.1:9090/_/reload",
+        )
+        .decode()
+        .strip()
+    )
     if not re.fullmatch(r"[0-9a-f]{64}", version):
         raise ValueError("canary reload did not return a policy digest")
     return version
@@ -67,23 +87,44 @@ def _load_policy(policy: Path, content: bytes) -> str:
 
 def _replay(output: Path, name: str, corpus: Path, edge: str, control: str, version: str) -> dict:
     run_id = f"{output.name}-{name}"
-    command = [sys.executable, str(ROOT / "scripts/gate_cli.py"), "run", "--corpus", str(corpus),
-               "--run-id", run_id, "--out", str(output), "--edge", edge, "--control", control,
-               "--expected-canary-version", version, "--docker-stats"]
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/gate_cli.py"),
+        "run",
+        "--corpus",
+        str(corpus),
+        "--run-id",
+        run_id,
+        "--out",
+        str(output),
+        "--edge",
+        edge,
+        "--control",
+        control,
+        "--expected-canary-version",
+        version,
+        "--docker-stats",
+    ]
     proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=45)
     path = output / run_id / "report.json"
     if proc.returncode not in (0, 1, 2) or not path.is_file():
         print(proc.stderr, file=sys.stderr)
         raise ValueError(f"{name} replay did not produce a gate report")
-    report = json.loads(path.read_text())
+    report = verified_file(path)
+    if proc.returncode != report["exit_code"]:
+        raise ValueError("gate exit mismatch")
     counts = report["counts"]
     reasons = ", ".join(report["reasons"])
-    print(f"{name}: {report['decision']}, paired {counts['paired_valid']}/{counts['expected_total']}, {reasons}")
+    print(
+        f"{name}: {report['decision']}, paired {counts['paired_valid']}/{counts['expected_total']}, {reasons}"
+    )
     return report
 
 
 def check(base: str, stage: Path, output_root: Path) -> int:
-    base_commit = _capture("git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
+    base_commit = (
+        _capture("git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
+    )
     baseline = _git_file(base_commit, BASELINE)
     if (ROOT / BASELINE).read_bytes() != baseline:
         raise ValueError("baseline policy differs from the base commit and requires a separate review")
@@ -97,37 +138,99 @@ def check(base: str, stage: Path, output_root: Path) -> int:
     corpus_bytes = _git_file(base_commit, BOUNDARY) if base_has_corpus else (ROOT / BOUNDARY).read_bytes()
     output = output_root.resolve() / f"pr-{uuid.uuid4().hex[:12]}"
     output.mkdir(parents=True, exist_ok=False)
-    inputs = {"base_commit": base_commit, "corpus_source": "base" if base_has_corpus else "checkout_bootstrap",
-              "changed_canary_policy": reference_bytes != candidate_bytes}
+    inputs = {
+        "base_commit": base_commit,
+        "corpus_source": "base" if base_has_corpus else "checkout_bootstrap",
+        "changed_canary_policy": reference_bytes != candidate_bytes,
+    }
     (output / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
     print(f"PR gate artifacts: {output}")
     print(f"Boundary corpus source: {inputs['corpus_source']}")
 
-    with tempfile.TemporaryDirectory() as temp:
-        corpus = Path(temp) / "boundary.json"
-        corpus.write_bytes(corpus_bytes)
-        try:
-            reference_version = _load_policy(policy, reference_bytes)
-            reference = _replay(output, "reference", corpus, edge, control, reference_version)
-            candidate_version = _load_policy(policy, candidate_bytes)
-            candidate = _replay(output, "candidate", corpus, edge, control, candidate_version)
-            rollback = None
-            if inputs["changed_canary_policy"]:
-                restored = _load_policy(policy, reference_bytes)
-                rollback = _replay(output, "rollback", corpus, edge, control, restored)
-            result = compare_runs(reference, candidate, rollback, max_new_benign_blocks=0)
-        finally:
-            _load_policy(policy, candidate_bytes)
-    report = json.dumps(result, indent=2)
-    (output / "comparison.json").write_text(report + "\n")
-    print(report)
-    return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[result["decision"]]
+    print("Policy-only comparison on checkout runtime. Cross-version compatibility is unverified.")
+    suites = {"boundary": corpus_bytes}
+    full = "corpora/synthetic_v1.json"
+    for name, path in (("boundary", BOUNDARY), ("full", full)):
+        checkout = (ROOT / path).read_bytes()
+        if name == "full":
+            if _capture("git", "ls-tree", base_commit, "--", path).strip():
+                suites[name] = _git_file(base_commit, path)
+            else:
+                print("Bootstrap only. Base lacks the full corpus.")
+                suites[name] = checkout
+        if suites[name] != checkout:
+            suites[name + "-checkout"] = checkout
+
+    with (policy.parent / ".trial.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        active = candidate_bytes
+
+        def switch(raw):
+            nonlocal active
+            if policy.is_symlink() or policy.read_bytes() != active:
+                raise ValueError("staged policy changed externally")
+            active = raw
+            return _load_policy(policy, raw)
+
+        for name, data in suites.items():
+            corpus = output / (name + ".json")
+            corpus.write_bytes(data)
+            try:
+                reference_version = switch(reference_bytes)
+                reference = _replay(output, name + "-reference", corpus, edge, control, reference_version)
+                version = switch(candidate_bytes)
+                candidate = _replay(output, name + "-candidate", corpus, edge, control, version)
+                rollback = None
+                if inputs["changed_canary_policy"]:
+                    restored = switch(reference_bytes)
+                    rollback = _replay(output, name + "-rollback", corpus, edge, control, restored)
+                result = compare_runs(reference, candidate, rollback)
+            finally:
+                switch(candidate_bytes)
+            (output / (name + "-comparison.json")).write_text(json.dumps(result, indent=2))
+            if name.startswith("full"):
+                known = [
+                    i for i, item in enumerate(json.loads(data)["items"]) if item.get("note") == "benign-33"
+                ]
+
+                def expected_failure(report):
+                    blocked = [
+                        r["index"]
+                        for r in report["fixture_results"]
+                        if r["label"] == "benign" and r["canary"] == "block"
+                    ]
+                    rate = 1 / sum(r["label"] == "benign" for r in report["fixture_results"])
+                    return (
+                        len(known) == 1
+                        and known == blocked
+                        and report["decision"] == "FAIL"
+                        and report["reasons"] == [f"delta_fpr_budget_exceeded:{rate:.6f}>0.000000"]
+                    )
+
+                if reference["decision"] != "PASS" and not expected_failure(reference):
+                    return 2
+                if (
+                    result["decision"] == "FAIL"
+                    and result["reasons"] == ["candidate_gate_failed"]
+                    and expected_failure(reference)
+                    and expected_failure(candidate)
+                    and not result["canary_changes"]
+                ):
+                    print("Unchanged known fixture. Release gate remains FAIL.")
+                    continue
+            elif reference["decision"] != "PASS":
+                return 2
+            if result["decision"] != "PASS":
+                return 1 if result["decision"] == "FAIL" else 2
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="Locally available PR base commit")
-    parser.add_argument("--policy-dir", required=True, type=Path, help="Directory mounted into the lab canary")
+    parser.add_argument(
+        "--policy-dir", required=True, type=Path, help="Directory mounted into the lab canary"
+    )
     parser.add_argument("--out", type=Path, default=ROOT / "reports" / "pr-policy")
     args = parser.parse_args()
     try:

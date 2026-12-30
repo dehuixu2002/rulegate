@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +38,7 @@ type ruleMeta struct {
 
 type policy struct {
 	waf     coraza.WAF
+	demo    bool
 	version string
 }
 
@@ -63,15 +68,16 @@ func (e *engine) load(path string) error {
 	if err != nil {
 		return err
 	}
-	version := fmt.Sprintf("%x", sha256.Sum256([]byte("coraza-3.9.0/crs-4.25.0\n"+directives)))
-	e.current.Store(&policy{waf, version})
+	identity, _ := json.Marshal([]string{"rulegate-v2", modules, directives})
+	version := fmt.Sprintf("%x", sha256.Sum256(identity))
+	e.current.Store(&policy{waf: waf, version: version, demo: strings.Contains(string(raw), "# rulegate-lab-demo-v1")})
 	return nil
 }
 
 func filterSafeTags(tags []string) []string {
 	out := make([]string, 0, min(len(tags), maxRuleTags))
 	for _, tag := range tags {
-		if safeTagRe.MatchString(tag) {
+		if len(tag) <= 128 && safeTagRe.MatchString(tag) {
 			out = append(out, tag)
 			if len(out) >= maxRuleTags {
 				break
@@ -97,6 +103,34 @@ func readInboundAnomalyScore(tx any) *int {
 	return &score
 }
 
+// Expose only shape, never a matched value. The lab engine still evaluates
+// the actual arguments. Reject duplicate, extra and nested JSON fields.
+func demoShape(r *http.Request, body []byte) string {
+	if r.Method != "POST" || r.URL.RequestURI() != "/api/v1/articles" ||
+		len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" ||
+		len(r.Header.Values("X-Lab-Marker")) != 0 {
+		return "other"
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') {
+		return "other"
+	}
+	key, err := d.Token()
+	if err != nil || key != "body" {
+		return "other"
+	}
+	v, err := d.Token()
+	if _, ok := v.(string); !ok || err != nil || d.More() {
+		return "other"
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') || d.Decode(new(any)) != io.EOF {
+		return "other"
+	}
+	return "article-body"
+}
+
 func (p *policy) inspect(r *http.Request, body []byte, ev *event) {
 	start := time.Now()
 	tx := p.waf.NewTransaction()
@@ -106,6 +140,10 @@ func (p *policy) inspect(r *http.Request, body []byte, ev *event) {
 		ev.AnomalyScore = readInboundAnomalyScore(tx)
 		// Never copy Message(), Data(), URI(), MatchedDatas(), AuditLog(), or Raw() into telemetry.
 		for _, match := range tx.MatchedRules() {
+			if len(ev.Rules) >= maxRuleMetaEntries {
+				ev.Truncated = true
+				break
+			}
 			rMeta := match.Rule()
 			id := rMeta.ID()
 			ev.Rules = append(ev.Rules, id)
@@ -140,7 +178,13 @@ func (p *policy) inspect(r *http.Request, body []byte, ev *event) {
 	}
 	tx.SetServerName(host)
 	tx.AddRequestHeader("Host", r.Host)
+	if p.demo {
+		tx.AddRequestHeader("X-RuleGate-Shape", demoShape(r, body))
+	}
 	for key, values := range r.Header {
+		if strings.EqualFold(key, "X-RuleGate-Shape") {
+			continue
+		}
 		for _, v := range values {
 			tx.AddRequestHeader(key, v)
 		}
